@@ -47,10 +47,9 @@ impl Scheduler {
         self.history.push_back((id, s, key, loss));
     }
     fn nack(&mut self, store: &MediaStore, id: u32, mut missing: Vec<u16>) {
-        let Some(index) = self.history.iter().position(|h| h.0 == id) else {
+        let Some(&(_, s, key, loss)) = self.history.iter().find(|h| h.0 == id) else {
             return;
         };
-        let (_, s, key, loss) = self.history.remove(index).unwrap();
         let Some(body) = store.cached(key, s.init) else {
             return;
         };

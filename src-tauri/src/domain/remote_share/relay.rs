@@ -429,8 +429,6 @@ async fn handle_remote_relay_rpc(
             }
             Err(error) => Err(error),
         },
-        "connect" => parse_relay_params(params)
-            .and_then(|request| relay_json(runtime.handle_connect(&client_id, request))),
         "bootstrap" => relay_json(runtime.handle_bootstrap(&client_id).await),
         "session.start" => match parse_relay_params(params) {
             Ok(request) => relay_json(runtime.handle_start(&client_id, request).await),

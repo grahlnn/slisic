@@ -172,25 +172,6 @@ impl RemoteShareRuntime {
             .unwrap_or_else(|| RemoteShareSession::default().view()))
     }
 
-    pub(super) fn handle_connect(
-        &self,
-        client_id: &str,
-        request: RemoteConnectRequest,
-    ) -> RemoteResult<RemoteConnectResponse> {
-        let code = self.ensure_code(&request.code)?;
-        self.media.prepare(client_id)?;
-        let mut sessions = self.lock_sessions()?;
-        sessions
-            .by_client
-            .entry(client_id.to_string())
-            .or_default()
-            .connected = true;
-        Ok(RemoteConnectResponse {
-            connected: true,
-            code,
-        })
-    }
-
     pub(super) async fn handle_bootstrap(
         &self,
         client_id: &str,

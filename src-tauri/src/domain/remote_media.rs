@@ -122,10 +122,16 @@ impl MediaStore {
         })
     }
     pub fn clear(&self) {
-        self.sessions.lock().unwrap().clear()
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear()
     }
     pub fn remove(&self, id: &str) {
-        self.sessions.lock().unwrap().remove(id);
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
     }
     pub fn prepare(&self, id: &str) -> Result<Timeline> {
         let epoch = self.clock.fetch_add(1, Ordering::Relaxed);
@@ -136,20 +142,25 @@ impl MediaStore {
         let snapshot = publication.snapshot();
         self.sessions
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(id.to_owned(), publication);
         Ok(snapshot)
     }
     pub fn snapshot(&self, id: &str) -> Result<Timeline> {
         self.sessions
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .map(Publication::snapshot)
             .ok_or_else(|| anyhow!("unknown session"))
     }
     pub fn advance(&self, id: &str, entry_id: &str) {
-        if let Some(session) = self.sessions.lock().unwrap().get_mut(id) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(id)
+        {
             if let Some(index) = session.tracks.iter().position(|(e, _)| e.id == entry_id) {
                 session.tracks.drain(..index);
             }
@@ -162,7 +173,7 @@ impl MediaStore {
         track: PlaybackTrack,
         prepared: Prepared,
     ) -> Result<Timeline> {
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let session = sessions
             .get_mut(id)
             .filter(|s| s.epoch == epoch && s.tracks.is_empty())
@@ -180,7 +191,7 @@ impl MediaStore {
         for (track, source) in tracks {
             items.push((track, self.prepare_source(source).await?))
         }
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let Some(session) = sessions
             .get_mut(id)
             .filter(|s| s.epoch == epoch && !s.tracks.is_empty())
@@ -218,14 +229,17 @@ impl MediaStore {
         Ok(prepared)
     }
     pub fn cached(&self, key: Key, init: bool) -> Option<Bytes> {
-        self.cache.lock().unwrap().get(key, init)
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key, init)
     }
     pub async fn fetch(self: &Arc<Self>, client: &str, s: Segment) -> Result<(Key, Bytes)> {
         ensure!(RATES.contains(&s.rate), "invalid bitrate");
         let p = self
             .sessions
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(client)
             .filter(|session| session.epoch == s.epoch)
             .and_then(|session| session.tracks.iter().find(|(e, _)| e.index == s.track))
@@ -245,7 +259,7 @@ impl MediaStore {
         ensure!(seg < total, "invalid segment");
         let key = Key(p.key, seg, rate);
         let mut ready = {
-            let mut cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(bytes) = cache.get(key, init) {
                 return Ok((key, bytes));
             }
@@ -272,14 +286,18 @@ impl MediaStore {
                         jobs.len() as u32,
                         |offset, header, part| {
                             let (k, tx) = &jobs[offset];
-                            store.cache.lock().unwrap().put(*k, header, part);
+                            store
+                                .cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .put(*k, header, part);
                             tx.send_replace(true);
                         },
                     );
                     if !matches!(timeout(Duration::from_secs(30), work).await, Ok(Ok(()))) {
                         log::warn!("remote AAC encoder stopped before end of window");
                     }
-                    let mut cache = store.cache.lock().unwrap();
+                    let mut cache = store.cache.lock().unwrap_or_else(|e| e.into_inner());
                     for (k, _) in jobs {
                         cache.running.remove(&k);
                     }
@@ -333,6 +351,12 @@ async fn encode(
     };
     let start = s.start_ms + seg * SEGMENT_MS;
     let duration = (s.end_ms - start).min(count * SEGMENT_MS);
+    // A container may advertise a few more samples than the decoder yields.
+    // Pad only the final window, including a seek past the last decoded sample.
+    let mut filter = format!("volume={}dB", s.gain_db);
+    if duration == s.end_ms - start {
+        filter.push_str(&format!(",apad=whole_dur={duration}ms"));
+    }
     let _usage = acquire_managed_binary_usage(ManagedBinary::Ffmpeg, "remote-media");
     let mut cmd = Command::new(&s.ffmpeg_path);
     #[cfg(windows)]
@@ -357,7 +381,7 @@ async fn encode(
             "-map_metadata",
             "-1",
             "-af",
-            &format!("volume={}dB", s.gain_db),
+            &filter,
             "-ac",
             "2",
             "-ar",

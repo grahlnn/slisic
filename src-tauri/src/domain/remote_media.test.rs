@@ -78,3 +78,81 @@ async fn ffmpeg_in_memory_clip_is_incremental_on_all_rungs() {
         assert_eq!(received, 2);
     }
 }
+
+impl MediaStore {
+    pub(in crate::domain) fn seed_fragment(&self, data: Bytes) -> Key {
+        let key = Key(1, 0, 64);
+        self.cache.lock().unwrap().put(key, Bytes::new(), data);
+        key
+    }
+}
+
+#[tokio::test]
+async fn v3_02_mp3_short_tail_produces_decodable_media_even_for_an_empty_seek() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mp3 = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=24000",
+            "-t",
+            "1950ms",
+            "-b:a",
+            "32k",
+            "-f",
+            "mp3",
+            "pipe:1",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(mp3.status.success());
+    let input = format!("data:audio/mpeg;base64,{}", STANDARD.encode(&mp3.stdout));
+    async fn decode(uri: &str) -> Vec<u8> {
+        let decoded = Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-i", uri, "-ac", "1", "-ar", "24000", "-f", "s16le", "pipe:1",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(decoded.status.success());
+        decoded.stdout
+    }
+    let actual = (decode(&input).await.len() / 48) as u32;
+    let end_ms = actual + 50;
+    assert!(actual < SEGMENT_MS && end_ms > SEGMENT_MS);
+    let source = Source {
+        ffmpeg_path: "ffmpeg".into(),
+        file_path: input.into(),
+        start_ms: 0,
+        end_ms,
+        gain_db: -3.,
+    };
+    for rate in RATES {
+        for seg in [0, 1] {
+            let mut parts = Vec::new();
+            encode(&source, seg, rate, 2 - seg, |index, init, media| {
+                assert_eq!(parts.len(), index);
+                assert_eq!(&media[4..8], b"moof");
+                parts.push([init, media].concat());
+            })
+            .await
+            .unwrap();
+            assert_eq!(parts.len(), (2 - seg) as usize);
+            let uri = format!(
+                "data:audio/mp4;base64,{}",
+                STANDARD.encode(parts.last().unwrap())
+            );
+            let tail = decode(&uri).await;
+            assert!(!tail.is_empty() && tail.len() <= 48 * 85);
+            if seg == 1 {
+                assert!(tail.iter().all(|&b| b == 0));
+            }
+        }
+    }
+    eprintln!("MP3 decoded {actual} ms, metadata {end_ms} ms, 4 rates x 2 tail windows");
+}

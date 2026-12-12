@@ -9,16 +9,22 @@ use std::{
 use tokio::sync::mpsc::UnboundedSender;
 use webrtc::{
     api::APIBuilder,
+    ice::url::{SchemeType, Url},
     ice_transport::{ice_candidate::RTCIceCandidateInit, ice_server::RTCIceServer},
     peer_connection::{
         RTCPeerConnection, configuration::RTCConfiguration,
+        policy::ice_transport_policy::RTCIceTransportPolicy,
         sdp::session_description::RTCSessionDescription,
     },
 };
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct RemoteIceServer {
-    pub urls: Vec<String>,
+    urls: Vec<String>,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    credential: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -111,12 +117,12 @@ impl RemoteP2pTransport {
         })
     }
     pub fn set_relay_events(&self, sender: UnboundedSender<String>) {
-        *self.relay.lock().unwrap() = Some(sender)
+        *self.relay.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender)
     }
     pub fn send_relay_frame(&self, frame: String) -> Result<()> {
         self.relay
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .ok_or_else(|| anyhow!("relay offline"))?
             .send(frame)?;
@@ -128,15 +134,35 @@ impl RemoteP2pTransport {
         )
     }
     pub fn update_ice_servers(&self, servers: Vec<RemoteIceServer>) {
-        *self.servers.lock().unwrap() = servers
+        *self.servers.lock().unwrap_or_else(|e| e.into_inner()) = servers
             .into_iter()
-            .flat_map(|s| s.urls)
-            .filter(|url| url.starts_with("stun:") || url.starts_with("stuns:"))
-            .map(|url| RTCIceServer {
-                urls: vec![url],
-                ..Default::default()
+            .filter_map(|mut server| {
+                let authenticated = !server.username.is_empty() && !server.credential.is_empty();
+                server.urls.retain(|raw| {
+                    Url::parse_url(raw).is_ok_and(|url| match url.scheme {
+                        SchemeType::Stun | SchemeType::Stuns => true,
+                        SchemeType::Turn | SchemeType::Turns => authenticated,
+                        _ => false,
+                    })
+                });
+                (!server.urls.is_empty()).then_some(RTCIceServer {
+                    urls: server.urls,
+                    username: server.username,
+                    credential: server.credential,
+                })
             })
             .collect();
+    }
+    fn configuration(&self) -> RTCConfiguration {
+        RTCConfiguration {
+            ice_servers: self
+                .servers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            ice_transport_policy: RTCIceTransportPolicy::All,
+            ..Default::default()
+        }
     }
     pub async fn close_all(&self) {
         let all = std::mem::take(&mut *self.peers.lock().await);
@@ -270,13 +296,9 @@ impl RemoteP2pTransport {
         Ok(())
     }
     async fn create_peer(&self, id: &str) -> Result<Arc<RTCPeerConnection>> {
-        let servers = self.servers.lock().unwrap().clone();
         let pc = APIBuilder::new()
             .build()
-            .new_peer_connection(RTCConfiguration {
-                ice_servers: servers,
-                ..Default::default()
-            })
+            .new_peer_connection(self.configuration())
             .await?;
         let client = id.to_owned();
         let store = self.store.clone();

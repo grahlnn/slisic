@@ -62,3 +62,36 @@ fn writer_resumes_only_at_the_low_water_mark() {
     assert_eq!(available_credit(LOW + 1), 0);
     assert_eq!(available_credit(HIGH), 0);
 }
+
+#[test]
+fn v3_03_repeat_nacks_reuse_history_until_cancel_or_eviction() {
+    let store = MediaStore::new();
+    let body = Bytes::from(vec![17; PAYLOAD + 5]);
+    let key = store.seed_fragment(body.clone());
+    let s = Segment {
+        epoch: 1,
+        track: 0,
+        seg: 0,
+        rate: 64,
+        init: false,
+    };
+    let mut q = Scheduler::default();
+    for id in 1..=MAX_REQUESTS as u32 + 1 {
+        assert!(q.reserve(id, s));
+        q.complete(id, s, Ok((key, body.clone())), 0.);
+        while q.pop().is_some() {}
+    }
+    assert_eq!(q.history.len(), MAX_REQUESTS);
+    q.nack(&store, 1, vec![0]);
+    assert!(q.pop().is_none());
+    for _ in 0..3 {
+        q.nack(&store, 2, vec![1, 1]);
+        let packet = q.pop().unwrap();
+        assert_eq!(packet[14], 1);
+        assert_eq!(&packet[HEADER..], &body[PAYLOAD..]);
+        assert!(q.pop().is_none());
+    }
+    q.cancel(2);
+    q.nack(&store, 2, vec![1]);
+    assert!(q.pop().is_none());
+}

@@ -24,14 +24,28 @@ fn i10_relay_before_offer_is_partitioned_by_client_generation_and_restart() {
     assert!(q.pending_candidates.is_empty());
 }
 #[test]
-fn direct_only_configuration() {
+fn v3_07_credentials_and_direct_candidates_survive_configuration() {
     let owner = RemoteP2pTransport::new(MediaStore::new());
-    owner.update_ice_servers(vec![RemoteIceServer {
-        urls: vec!["turn:host".into(), "stun:host".into()],
-    }]);
-    let servers = owner.servers.lock().unwrap();
-    assert_eq!(servers.len(), 1);
-    assert_eq!(servers[0].urls, ["stun:host"]);
+    let urls = [
+        "turn:turn.example.test:3478?transport=udp",
+        "turns:turn.example.test:5349?transport=tcp",
+    ];
+    owner.update_ice_servers(serde_json::from_value(serde_json::json!([
+        {"urls":["stun:stun.example.test", "stuns:stun.example.test", "turn:missing.example.test"]},
+        {"urls":urls, "username":"viewer", "credential":"test-password"},
+        {"urls":["https://not-ice.example.test"]}
+    ])).unwrap());
+    let config = owner.configuration();
+    assert_eq!(config.ice_transport_policy, RTCIceTransportPolicy::All);
+    assert_eq!(config.ice_servers.len(), 2);
+    assert_eq!(
+        config.ice_servers[0].urls,
+        ["stun:stun.example.test", "stuns:stun.example.test"]
+    );
+    let turn = &config.ice_servers[1];
+    assert_eq!(turn.urls, urls);
+    assert_eq!(turn.username, "viewer");
+    assert_eq!(turn.credential, "test-password");
 }
 #[tokio::test]
 async fn pr_sctp_tail_loss_still_waits_for_t3() {

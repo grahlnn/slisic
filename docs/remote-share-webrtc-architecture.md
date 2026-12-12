@@ -1,9 +1,10 @@
 # Remote listening over WebRTC v3
 
 The Host chooses tracks from the existing playlist and recommendation machinery. The viewer owns
-play, pause and the playback clock. Both peers need a direct ICE path. The signaling server carries
-pairing, presence, metadata, RPC and directed SDP/ICE messages. Both endpoints filter the configured
-ICE servers to STUN. Library files, audio fragments and repair payloads stay on the two endpoints.
+play, pause and the playback clock. The signaling server carries pairing, presence, metadata,
+RPC and directed SDP/ICE messages. Both endpoints keep the configured STUN and authenticated
+TURN server groups, including their credentials. ICE policy `all` allows direct candidates
+and automatic TURN fallback. The HTTP and signaling services carry no audio payloads.
 
 ## Session and timing
 
@@ -26,7 +27,8 @@ ICE servers to STUN. Library files, audio fragments and repair payloads stay on 
 
 `remote_media.rs` runs the managed FFmpeg binary on the source interval with the Host's gain.
 AAC-LC access units have 1,024 samples. A 2,048 ms grid gives 48, 64 and 96 units at 24, 32 and
-48 kHz. The two highest rates use 48 kHz. The encoder drops its priming unit. A bounded pipe
+48 kHz. The two highest rates use 48 kHz. The encoder drops its priming unit. For the terminal window FFmpeg pads to the
+requested duration if the decoder reaches the end early, even on an empty seek. A bounded pipe
 reader emits the initialization boxes and each complete movie fragment as it arrives. Up to eight
 fragments share a process window and four encoders can run concurrently. A waiting request observes
 its own fragment through a watch channel. The FIFO store caps retained initialization and media
@@ -58,7 +60,9 @@ shards. At loss up to 0.2% there is no parity. Higher loss selects 3.2 times los
 `media_writer.rs` reserves a deadline before awaiting an encoder. Pending earlier work blocks
 later ordinary sends. Missing-index repairs take precedence. One writer spends a 16-frame
 credit batch and waits for the low-water callback at half that amount. Registration happens on
-channel open when the underlying SCTP stream exists. One request admits one repair attempt.
+channel open when the underlying SCTP stream exists. The viewer sends up to three missing-index
+requests spaced by the estimated round trip plus the reorder guard. The Host retains up to 64
+recent request keys until cancellation or eviction. Repair attempts borrow the same entry.
 
 ## Verification
 

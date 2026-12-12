@@ -74,8 +74,8 @@ host or granting viewers library write access.
 - The browser viewer can select and stop playback but cannot edit the Host
   library, playlists, liked state, ranges, or connection-code ownership.
 - The relay handles connection codes, presence, RPC and WebRTC signaling.
-  Audio travels directly over one unordered, zero-retransmission DataChannel.
-  Both peers use STUN and require a direct ICE path.
+  Audio travels over one unordered, zero-retransmission DataChannel.
+  ICE prefers a direct path and can use an authenticated TURN server if needed.
 - The Host clips the local source, applies its loudness gain and emits AAC-LC
   fragments as soon as they are encoded. The viewer requests 64, 96, 128 or
   192 kbps based on playable buffer and delivery rate.

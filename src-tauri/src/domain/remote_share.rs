@@ -149,19 +149,6 @@ enum RemotePlaybackState {
     Playing,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RemoteConnectRequest {
-    code: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RemoteConnectResponse {
-    connected: bool,
-    code: String,
-}
-
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteShareStatus {
@@ -360,7 +347,6 @@ async fn serve_remote_share_gateway(runtime: Arc<RemoteShareRuntime>) -> Result<
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), REMOTE_SHARE_PORT);
     let app = Router::new()
         .route("/", get(remote_share_health))
-        .route("/api/connect", post(connect_remote_share))
         .route("/api/bootstrap", get(bootstrap_remote_share))
         .route("/api/session/start", post(start_remote_session))
         .route("/api/session/stop", post(stop_remote_session))
@@ -423,15 +409,6 @@ pub async fn set_remote_share_code(code: String) -> std::result::Result<RemoteSh
         .set_code(code)
         .await
         .map_err(|error| error.message)
-}
-
-async fn connect_remote_share(
-    State(runtime): State<Arc<RemoteShareRuntime>>,
-    Json(request): Json<RemoteConnectRequest>,
-) -> RemoteResult<Json<RemoteConnectResponse>> {
-    Ok(Json(
-        runtime.handle_connect(DEFAULT_REMOTE_CLIENT_ID, request)?,
-    ))
 }
 
 async fn bootstrap_remote_share(
@@ -504,14 +481,14 @@ impl RemoteShareRuntime {
         self.media.remove(client_id);
     }
 
-    fn ensure_code(&self, code: &str) -> RemoteResult<String> {
+    fn ensure_code(&self, code: &str) -> RemoteResult<()> {
         let code = normalize_remote_pairing_code(code)?;
         let settings = self.lock_settings()?;
         if !settings.enabled {
             return Err(RemoteShareError::unauthorized("remote share is disabled"));
         }
         if settings.code == code {
-            Ok(settings.code.clone())
+            Ok(())
         } else {
             Err(RemoteShareError::unauthorized("invalid remote share code"))
         }
