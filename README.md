@@ -73,18 +73,14 @@ host or granting viewers library write access.
   not ownership of that code.
 - The browser viewer can select and stop playback but cannot edit the Host
   library, playlists, liked state, ranges, or connection-code ownership.
-- The application relay owns durable code uniqueness, online presence, RPC, ICE
-  configuration, and directed WebRTC signaling. It carries no HLS manifests,
-  segments, byte ranges, or audio payloads.
-- Audio is one append-only HLS timeline transported over WebRTC DataChannels,
-  directly when possible or through TURN when NAT traversal requires it.
-- The viewer resolves immutable HLS assets through memory, current-session
-  IndexedDB storage, and then P2P. Foreground playback and forward reserve share
-  one priority scheduler, so retries cannot create a second media object or
-  reorder the timeline.
-- Relay reconnects and network-interface changes revalidate the P2P supply path;
-  they do not pause, seek, replace the audio source, or advance a track by
-  themselves.
+- The relay handles connection codes, presence, RPC and WebRTC signaling.
+  Audio travels directly over one unordered, zero-retransmission DataChannel.
+  Both peers use STUN and require a direct ICE path.
+- The Host clips the local source, applies its loudness gain and emits AAC-LC
+  fragments as soon as they are encoded. The viewer requests 64, 96, 128 or
+  192 kbps based on playable buffer and delivery rate.
+- The audio element owns elapsed time and track boundaries. A signaling
+  reconnect preserves the current media timeline and the in-memory buffer.
 
 ### Spectrum And Editing
 
@@ -124,9 +120,12 @@ src-tauri/
   src/domain/playlists/           Library and playlist persistence
   src/domain/playlist_playback/   Playable index and recommendation planning
   src/domain/player/              Playback lifecycle, waveform, and seek
-  src/domain/remote_share.rs      Host session, relay control, and HLS timeline
-  src/domain/remote_p2p_hls.rs    Append-only remote HLS publication
-  src/domain/remote_p2p_transport.rs WebRTC DataChannel asset supply
+  src/domain/remote_share.rs      Host session and local API
+  src/domain/remote_share/        Queue, first slot, ownership and signaling
+  src/domain/remote_media.rs      Incremental fMP4 and fragment cache
+  src/domain/media_wire.rs        SLH2 framing and systematic parity
+  src/domain/media_writer.rs      Deadline scheduling and channel backpressure
+  src/domain/remote_p2p_transport.rs WebRTC negotiation and trickled candidates
   src/domain/remote_host_identity.rs Device identity and code ownership
   src/domain/meta/                Save root configuration
   src/utils/                      Window, binary, file, and platform utilities
@@ -213,9 +212,8 @@ The behavior design documents are part of the project contract:
 - `src-tauri/src/domain/playlist_playback/playback-selection.design.md`
 - `src/components/spectrum/SpectrumVisualizer.design.md`
 - `docs/blog/playlist-local-attractors.md`
-- `docs/remote-p2p-buffered-hls-architecture.md`
+- `docs/remote-share-webrtc-architecture.md`
 - `docs/remote-connection-code-ownership-architecture.md`
-- `docs/remote-playback-liveness-proof.md`
 
 They describe the owner boundaries, invariants, fallback rules, cache rules,
 async cancellation rules, and known exceptions for the main behavior systems.
