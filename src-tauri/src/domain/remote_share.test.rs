@@ -338,6 +338,7 @@ fn v3_viewer_contract_keeps_source_locations_local_and_projects_clipped_duration
         entries: vec![crate::domain::remote_media::Entry {
             id: "9-0".to_owned(),
             index: 0,
+            gain_db: -3.125,
             track,
         }],
     });
@@ -346,7 +347,7 @@ fn v3_viewer_contract_keeps_source_locations_local_and_projects_clipped_duration
     assert_eq!(view["epoch"], 9);
     let entry = &view["entries"][0];
     assert_eq!(entry["id"], "9-0");
-    assert!(entry["gainDb"].is_number());
+    assert_eq!(entry["gainDb"], -3.125);
     assert_eq!(
         entry["track"],
         serde_json::json!({

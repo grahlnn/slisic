@@ -247,7 +247,7 @@ impl From<Timeline> for RemoteTimeline {
                     id: entry.id,
                     track: RemoteTrackView::from_track(&entry.track),
                     index: entry.index,
-                    gain_db: remote_audio_gain_db(&entry.track),
+                    gain_db: entry.gain_db,
                 })
                 .collect(),
         }
