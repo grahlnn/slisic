@@ -219,7 +219,7 @@ fn remote_next_queue_refill_preserves_the_existing_forward_frontier() {
 }
 
 #[test]
-fn failed_hls_publication_rolls_back_only_its_new_queue_suffix() {
+fn failed_timeline_publication_rolls_back_only_its_new_queue_suffix() {
     let current = test_track("current");
     let existing = test_track("existing");
     let first = test_track("first");
@@ -254,21 +254,21 @@ fn failed_hls_publication_rolls_back_only_its_new_queue_suffix() {
 }
 
 #[test]
-fn hls_boundary_identity_advances_repeated_tracks_exactly_once() {
+fn boundary_identity_advances_repeated_tracks_exactly_once() {
     let repeated = test_track("repeated");
     let following = test_track("following");
     let mut session = RemoteShareSession {
         state: RemotePlaybackState::Playing,
         current: Some(repeated.clone()),
-        current_hls_entry_id: Some("entry-1".to_owned()),
+        current_entry_id: Some("entry-1".to_owned()),
         queue: VecDeque::from([repeated.clone(), following]),
         ..Default::default()
     };
 
-    assert!(session.commit_hls_boundary("entry-2", &repeated).unwrap());
-    assert_eq!(session.current_hls_entry_id.as_deref(), Some("entry-2"));
+    assert!(session.commit_boundary("entry-2", &repeated).unwrap());
+    assert_eq!(session.current_entry_id.as_deref(), Some("entry-2"));
     assert_eq!(session.queue.len(), 1);
-    assert!(!session.commit_hls_boundary("entry-2", &repeated).unwrap());
+    assert!(!session.commit_boundary("entry-2", &repeated).unwrap());
     assert_eq!(session.queue.len(), 1);
 }
 
@@ -322,4 +322,36 @@ fn relay_authentication_messages_preserve_ownership_coordinates() {
             ..
         } if code == "GRAHLNN"
     ));
+}
+
+#[test]
+fn v3_viewer_contract_keeps_source_locations_local_and_projects_clipped_duration() {
+    let request: RemoteStartRequest = serde_json::from_value(serde_json::json!({
+        "code": "ABCD", "playlistName": "PlayList 1", "order": 9
+    }))
+    .unwrap();
+    let mut track = test_track("song");
+    track.start_ms = 200;
+    track.end_ms = 4296;
+    let timeline = RemoteTimeline::from(Timeline {
+        epoch: request.order,
+        entries: vec![crate::domain::remote_media::Entry {
+            id: "9-0".to_owned(),
+            index: 0,
+            track,
+        }],
+    });
+    let view = serde_json::to_value(timeline).unwrap();
+    assert_eq!(view["version"], 3);
+    assert_eq!(view["epoch"], 9);
+    let entry = &view["entries"][0];
+    assert_eq!(entry["id"], "9-0");
+    assert!(entry["gainDb"].is_number());
+    assert_eq!(
+        entry["track"],
+        serde_json::json!({
+            "title":"song", "playlistName":request.playlist_name, "startMs":200,
+            "endMs":4296, "durationMs":4096
+        })
+    );
 }

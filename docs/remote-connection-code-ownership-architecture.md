@@ -30,7 +30,7 @@ This design does not change:
 
 - the one-field Hero connection experience;
 - Hero's read-only authority;
-- the P2P HLS media path;
+- the direct P2P media path,
 - relay's signaling-only media boundary;
 - playlist or recommendation behavior.
 
