@@ -1,4 +1,49 @@
 use super::*;
+use futures_util::future::BoxFuture;
+use tokio::sync::mpsc::{self, Sender};
+
+#[derive(Default)]
+pub(super) struct SignalLanes(HashMap<String, Sender<BoxFuture<'static, ()>>>);
+
+pub(super) enum RelayLane {
+    Inline,
+    Rpc,
+    Signal(String),
+}
+
+impl SignalLanes {
+    pub(super) fn dispatch(&mut self, lane: RelayLane, job: BoxFuture<'static, ()>) {
+        use mpsc::error::TrySendError;
+        let client = match lane {
+            RelayLane::Rpc => {
+                task::spawn(job);
+                return;
+            }
+            RelayLane::Signal(client) => client,
+            RelayLane::Inline => unreachable!("inline message"),
+        };
+        let job = match self.0.get(&client) {
+            Some(lane) => match lane.try_send(job) {
+                Ok(()) => return,
+                Err(TrySendError::Closed(job)) => job,
+                Err(TrySendError::Full(_)) => {
+                    log::warn!(target: REMOTE_SHARE_LOG_TARGET, "remote relay signal queue full");
+                    return;
+                }
+            },
+            None => job,
+        };
+        self.0.retain(|_, lane| !lane.is_closed());
+        let (tx, mut rx) = mpsc::channel::<BoxFuture<'static, ()>>(128);
+        let _ = tx.try_send(job);
+        self.0.insert(client, tx);
+        task::spawn(async move {
+            while let Ok(Some(job)) = timeout(Duration::from_secs(60), rx.recv()).await {
+                job.await;
+            }
+        });
+    }
+}
 #[derive(Debug, Deserialize)]
 #[serde(
     tag = "kind",
@@ -26,7 +71,6 @@ pub(super) enum RemoteRelayInbound {
         ice_servers: Vec<RemoteIceServer>,
     },
     PeerState {
-        host_connected: bool,
         client_connected: bool,
         #[serde(default)]
         ice_servers: Vec<RemoteIceServer>,
@@ -44,6 +88,18 @@ pub(super) enum RemoteRelayInbound {
         client_id: Option<String>,
         signal: RemoteP2pSignal,
     },
+}
+
+impl RemoteRelayInbound {
+    pub(super) fn lane(&self) -> RelayLane {
+        match self {
+            Self::RpcRequest { .. } => RelayLane::Rpc,
+            Self::P2pSignal { client_id, .. } => {
+                RelayLane::Signal(normalize_remote_client_id(client_id.as_deref()))
+            }
+            _ => RelayLane::Inline,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -136,6 +192,7 @@ async fn serve_remote_relay_socket(
     let connected_at = Instant::now();
     let connection_epoch = current_epoch_micros();
     let mut client_connected = false;
+    let mut signals = SignalLanes::default();
     let mut heartbeat = interval(REMOTE_RELAY_HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -174,29 +231,31 @@ async fn serve_remote_relay_socket(
                     continue;
                 }
                 let text = message.into_text()?;
-                if let Some((_host_connected, next_client_connected)) = remote_relay_peer_state(&text) {
-                    client_connected = next_client_connected;
+                let inbound = match serde_json::from_str::<RemoteRelayInbound>(&text) {
+                    Ok(inbound) => inbound,
+                    Err(error) => {
+                        log::warn!(target: REMOTE_SHARE_LOG_TARGET, "remote_share_relay_message_ignored reason=invalid_json error={error}");
+                        continue;
+                    }
+                };
+                if let RemoteRelayInbound::PeerState { client_connected: online, .. } = &inbound {
+                    client_connected = *online;
                 }
-                if remote_relay_message_is_rpc_request(&text) {
+                let lane = inbound.lane();
+                if !matches!(lane, RelayLane::Inline) {
                     let runtime = Arc::clone(&runtime);
-                    let response_tx = outbound_tx.clone();
-                    let message_active_code = active_code.clone();
-                    task::spawn(async move {
-                        let Some(response) = handle_remote_relay_message(
-                            runtime,
-                            &text,
-                            &message_active_code,
-                            connection_epoch,
-                        ).await else {
-                            return;
-                        };
-                        let _ = response_tx.send(response);
-                    });
+                    let code = active_code.clone();
+                    let respond = outbound_tx.clone();
+                    signals.dispatch(lane, Box::pin(async move {
+                        if let Some(response) = handle_remote_relay_message(runtime, inbound, &code, connection_epoch).await {
+                            let _ = respond.send(response);
+                        }
+                    }));
                     continue;
                 }
                 let Some(response) = handle_remote_relay_message(
                     Arc::clone(&runtime),
-                    &text,
+                    inbound,
                     &active_code,
                     connection_epoch,
                 ).await else {
@@ -209,18 +268,6 @@ async fn serve_remote_relay_socket(
             }
         }
     }
-}
-
-pub(super) fn remote_relay_message_is_rpc_request(text: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(text)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("kind")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
-        .is_some_and(|kind| kind == "rpc_request")
 }
 
 pub(super) async fn await_remote_relay_write<F, T, E>(operation: F, max_wait: Duration) -> Result<T>
@@ -243,35 +290,12 @@ fn is_expected_remote_relay_disconnect(error: &anyhow::Error) -> bool {
     )
 }
 
-fn remote_relay_peer_state(text: &str) -> Option<(bool, bool)> {
-    match serde_json::from_str::<RemoteRelayInbound>(text).ok()? {
-        RemoteRelayInbound::PeerState {
-            host_connected,
-            client_connected,
-            ..
-        } => Some((host_connected, client_connected)),
-        _ => None,
-    }
-}
-
 async fn handle_remote_relay_message(
     runtime: Arc<RemoteShareRuntime>,
-    text: &str,
+    inbound: RemoteRelayInbound,
     active_code: &str,
     connection_epoch: u64,
 ) -> Option<String> {
-    let inbound = match serde_json::from_str::<RemoteRelayInbound>(text) {
-        Ok(inbound) => inbound,
-        Err(error) => {
-            log::warn!(
-                target: REMOTE_SHARE_LOG_TARGET,
-                "remote_share_relay_message_ignored reason=invalid_json error=\"{}\"",
-                error
-            );
-            return None;
-        }
-    };
-
     let outbound = match inbound {
         RemoteRelayInbound::HostChallenge { nonce, expires_at } => {
             if current_epoch_millis() > expires_at {
@@ -353,36 +377,13 @@ async fn handle_remote_relay_message(
         }
         RemoteRelayInbound::P2pSignal { client_id, signal } => {
             let client_id = normalize_remote_client_id(client_id.as_deref());
-            let closes_peer = matches!(signal, RemoteP2pSignal::Close);
-            let (signal_generation, signal_revision) = match &signal {
-                RemoteP2pSignal::Offer {
-                    generation,
-                    revision,
-                    ..
-                }
-                | RemoteP2pSignal::Answer {
-                    generation,
-                    revision,
-                    ..
-                } => (*generation, *revision),
-                RemoteP2pSignal::Candidate {
-                    generation,
-                    revision,
-                    ..
-                } => (*generation, *revision),
-                RemoteP2pSignal::Close | RemoteP2pSignal::Error { .. } => (0, 0),
-            };
+            let (signal_generation, signal_revision) = signal.attempt();
             match runtime
                 .p2p_transport
-                .handle_signal(&client_id, signal)
+                .handle_signal(&client_id, signal, || runtime.remove_client(&client_id))
                 .await
             {
-                Ok(()) => {
-                    if closes_peer {
-                        runtime.remove_client(&client_id);
-                    }
-                    return None;
-                }
+                Ok(()) => return None,
                 Err(error) => Some(RemoteRelayOutbound::P2pSignal {
                     client_id,
                     signal: RemoteP2pSignal::Error {
@@ -406,6 +407,10 @@ async fn handle_remote_relay_message(
     }))
 }
 
+pub(super) fn relay_pong() -> serde_json::Value {
+    serde_json::json!("pong")
+}
+
 async fn handle_remote_relay_rpc(
     runtime: Arc<RemoteShareRuntime>,
     id: String,
@@ -422,7 +427,7 @@ async fn handle_remote_relay_rpc(
         client_id.len()
     );
     let result = match method.as_str() {
-        "ping" => Ok(serde_json::json!("pong")),
+        "ping" => Ok(relay_pong()),
         "prefetch" => match parse_relay_params::<ReserveHint>(params) {
             Ok(hint) => {
                 relay_json(runtime.apply_prefetch_reserve(&client_id, hint.revision, hint.tracks))

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc::UnboundedSender;
 use webrtc::{
@@ -20,11 +20,26 @@ use webrtc::{
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct RemoteIceServer {
+    #[serde(deserialize_with = "ice_urls")]
     urls: Vec<String>,
     #[serde(default)]
     username: String,
     #[serde(default)]
     credential: String,
+}
+fn ice_urls<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Urls {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Urls::deserialize(deserializer)? {
+        Urls::One(url) => vec![url],
+        Urls::Many(urls) => urls,
+    })
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -49,7 +64,42 @@ pub(super) enum RemoteP2pSignal {
         generation: u64,
         revision: u64,
     },
-    Close,
+    Close {
+        #[serde(default)]
+        generation: u64,
+        #[serde(default)]
+        revision: u64,
+    },
+}
+impl RemoteP2pSignal {
+    pub(super) fn attempt(&self) -> (u64, u64) {
+        match self {
+            Self::Offer {
+                generation,
+                revision,
+                ..
+            }
+            | Self::Answer {
+                generation,
+                revision,
+                ..
+            }
+            | Self::Candidate {
+                generation,
+                revision,
+                ..
+            }
+            | Self::Error {
+                generation,
+                revision,
+                ..
+            }
+            | Self::Close {
+                generation,
+                revision,
+            } => (*generation, *revision),
+        }
+    }
 }
 struct Peer {
     generation: u64,
@@ -97,15 +147,18 @@ impl IceInbox {
 }
 
 #[derive(Default)]
-struct Peers {
-    active: HashMap<String, Peer>,
+struct ClientPeer {
+    active: Option<Peer>,
     inbox: IceInbox,
+    retired: (u64, u64),
+    closed: bool,
+    last_signal: Option<Instant>,
 }
 pub(super) struct RemoteP2pTransport {
     store: Arc<MediaStore>,
     relay: Mutex<Option<UnboundedSender<String>>>,
     servers: Mutex<Vec<RTCIceServer>>,
-    peers: tokio::sync::Mutex<Peers>,
+    peers: Mutex<HashMap<String, Arc<tokio::sync::Mutex<ClientPeer>>>>,
 }
 impl RemoteP2pTransport {
     pub fn new(store: Arc<MediaStore>) -> Arc<Self> {
@@ -113,7 +166,7 @@ impl RemoteP2pTransport {
             store,
             relay: Mutex::default(),
             servers: Mutex::default(),
-            peers: tokio::sync::Mutex::default(),
+            peers: Mutex::default(),
         })
     }
     pub fn set_relay_events(&self, sender: UnboundedSender<String>) {
@@ -165,22 +218,61 @@ impl RemoteP2pTransport {
         }
     }
     pub async fn close_all(&self) {
-        let all = std::mem::take(&mut *self.peers.lock().await);
-        for p in all.active.into_values() {
-            let _ = p.connection.close().await;
+        let all = std::mem::take(&mut *self.peers.lock().unwrap_or_else(|e| e.into_inner()));
+        for lane in all.into_values() {
+            let mut state = lane.lock().await;
+            state.retired = (u64::MAX, u64::MAX);
+            state.closed = true;
+            let peer = state.active.take();
+            drop(state);
+            if let Some(peer) = peer {
+                close_peer(peer.connection).await;
+            }
         }
     }
-    pub async fn handle_signal(self: &Arc<Self>, id: &str, signal: RemoteP2pSignal) -> Result<()> {
-        let mut peers = self.peers.lock().await;
-        let current = peers.active.get(id);
+    pub async fn handle_signal(
+        self: &Arc<Self>,
+        id: &str,
+        signal: RemoteP2pSignal,
+        on_close: impl FnOnce(),
+    ) -> Result<()> {
+        let lane = {
+            let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+            if peers.len() >= 64 && !peers.contains_key(id) {
+                peers.retain(|_, lane| {
+                    Arc::strong_count(lane) > 1
+                        || lane.try_lock().map_or(true, |state| {
+                            state.active.is_some()
+                                || state
+                                    .last_signal
+                                    .is_some_and(|last| last.elapsed() < Duration::from_secs(120))
+                        })
+                });
+            }
+            peers.entry(id.to_owned()).or_default().clone()
+        };
+        let mut peers = lane.lock().await;
+        let attempt = signal.attempt();
+        let current = peers.active.as_ref();
+        let closing = matches!(signal, RemoteP2pSignal::Close { .. });
+        if attempt.0 == 0
+            || attempt < peers.retired
+            || (attempt == peers.retired && (!closing || peers.closed))
+            || current.is_some_and(|p| attempt < (p.generation, p.revision))
+        {
+            return Ok(());
+        }
+        peers.last_signal = Some(Instant::now());
+        let current = peers.active.as_ref();
         match signal {
-            RemoteP2pSignal::Close => {
-                peers
-                    .inbox
-                    .pending_candidates
-                    .retain(|(c, _, _), _| c != id);
-                if let Some(peer) = peers.active.remove(id) {
-                    peer.connection.close().await?;
+            RemoteP2pSignal::Close { .. } => {
+                peers.retired = attempt;
+                peers.closed = true;
+                peers.inbox.take(id, attempt.0, attempt.1);
+                let peer = peers.active.take();
+                on_close();
+                if let Some(peer) = peer {
+                    close_peer(peer.connection).await;
                 }
             }
             RemoteP2pSignal::Candidate {
@@ -189,9 +281,6 @@ impl RemoteP2pTransport {
                 candidate,
             } => {
                 if let Some(peer) = current {
-                    if (generation, revision) < (peer.generation, peer.revision) {
-                        return Ok(());
-                    }
                     if (generation, revision) == (peer.generation, peer.revision) {
                         peer.connection.add_ice_candidate(candidate).await?;
                         return Ok(());
@@ -205,9 +294,6 @@ impl RemoteP2pTransport {
                 revision,
             } => {
                 if let Some(peer) = current {
-                    if (generation, revision) < (peer.generation, peer.revision) {
-                        return Ok(());
-                    }
                     if (generation, revision) == (peer.generation, peer.revision) {
                         return self.signal(
                             id,
@@ -222,7 +308,9 @@ impl RemoteP2pTransport {
                 let remote = RTCSessionDescription::offer(sdp)?;
                 let connection = match current.filter(|p| p.generation == generation) {
                     Some(peer) => peer.connection.clone(),
-                    None => self.create_peer(id).await?,
+                    None => {
+                        tokio::time::timeout(Duration::from_secs(3), self.create_peer(id)).await??
+                    }
                 };
                 let weak = Arc::downgrade(self);
                 let client = id.to_owned();
@@ -257,26 +345,25 @@ impl RemoteP2pTransport {
                 let sdp = match answer {
                     Ok(Ok(sdp)) => sdp,
                     failure => {
-                        let _ = connection.close().await;
                         if peers
                             .active
-                            .get(id)
+                            .as_ref()
                             .is_some_and(|p| p.generation == generation)
                         {
-                            peers.active.remove(id);
+                            peers.active = None;
                         }
-                        return Err(anyhow!("negotiation failed: {failure:?}"));
+                        peers.retired = attempt;
+                        peers.closed = false;
+                        tokio::spawn(close_peer(connection));
+                        return Err(negotiation_error(failure));
                     }
                 };
-                let old = peers.active.insert(
-                    id.to_owned(),
-                    Peer {
-                        generation,
-                        revision,
-                        connection,
-                        answer: sdp.clone(),
-                    },
-                );
+                let old = peers.active.replace(Peer {
+                    generation,
+                    revision,
+                    connection,
+                    answer: sdp.clone(),
+                });
                 let sent = self.signal(
                     id,
                     RemoteP2pSignal::Answer {
@@ -287,7 +374,7 @@ impl RemoteP2pTransport {
                 );
                 drop(peers);
                 if let Some(old) = old.filter(|p| p.generation != generation) {
-                    let _ = old.connection.close().await;
+                    tokio::spawn(close_peer(old.connection));
                 }
                 sent?;
             }
@@ -317,6 +404,31 @@ impl RemoteP2pTransport {
             })
         }));
         Ok(Arc::new(pc))
+    }
+}
+
+async fn close_peer(connection: Arc<RTCPeerConnection>) {
+    let _ = tokio::time::timeout(Duration::from_secs(3), connection.close()).await;
+}
+
+fn negotiation_error(
+    failure: std::result::Result<Result<String>, tokio::time::error::Elapsed>,
+) -> anyhow::Error {
+    match failure {
+        Ok(Err(error))
+            if error.chain().any(|cause| {
+                matches!(
+                    cause.downcast_ref::<webrtc::Error>(),
+                    Some(webrtc::Error::Ice(
+                        webrtc::ice::Error::ErrRestartWhenGathering
+                    ))
+                )
+            }) =>
+        {
+            anyhow!("ice_restart_while_gathering")
+        }
+        Ok(Err(error)) => error.context("negotiation failed"),
+        _ => anyhow!("negotiation timed out"),
     }
 }
 

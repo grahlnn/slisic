@@ -52,15 +52,41 @@ async fn relay_write_timeout_releases_a_stuck_connection() {
     );
 }
 
-#[test]
-fn relay_rpc_requests_use_the_nonblocking_dispatch_lane() {
-    assert!(remote_relay_message_is_rpc_request(
-        r#"{"kind":"rpc_request","id":"1","method":"session.start"}"#,
-    ));
-    assert!(!remote_relay_message_is_rpc_request(
-        r#"{"kind":"p2p_signal","signal":{"type":"close"}}"#,
-    ));
-    assert!(!remote_relay_message_is_rpc_request("not-json"));
+#[tokio::test]
+async fn relay_pong_is_independent_of_a_blocked_offer_and_preserves_signal_order() {
+    let mut lanes = SignalLanes::default();
+    let parse = |json| {
+        serde_json::from_str::<RemoteRelayInbound>(json)
+            .unwrap()
+            .lane()
+    };
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    let (tx, mut rx) = unbounded_channel();
+    let started = tx.clone();
+    lanes.dispatch(parse(r#"{"kind":"p2p_signal","clientId":"a","signal":{"type":"offer","generation":1,"revision":1,"sdp":""}}"#),
+        Box::pin(async move {
+            started.send("offer".to_owned()).unwrap();
+            blocked.await.unwrap();
+        }));
+    assert_eq!(rx.recv().await.as_deref(), Some("offer"));
+    let next = tx.clone();
+    lanes.dispatch(parse(r#"{"kind":"p2p_signal","clientId":"a","signal":{"type":"close","generation":1,"revision":1}}"#),
+        Box::pin(async move { next.send("close".to_owned()).unwrap(); }));
+    lanes.dispatch(
+        parse(r#"{"kind":"rpc_request","id":"p","method":"ping"}"#),
+        Box::pin(async move {
+            tx.send(relay_pong().as_str().unwrap().to_owned()).unwrap();
+        }),
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("pong")
+    );
+    release.send(()).unwrap();
+    assert_eq!(rx.recv().await.as_deref(), Some("close"));
 }
 
 #[test]

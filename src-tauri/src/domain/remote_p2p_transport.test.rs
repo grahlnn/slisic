@@ -33,11 +33,12 @@ fn v3_07_credentials_and_direct_candidates_survive_configuration() {
     owner.update_ice_servers(serde_json::from_value(serde_json::json!([
         {"urls":["stun:stun.example.test", "stuns:stun.example.test", "turn:missing.example.test"]},
         {"urls":urls, "username":"viewer", "credential":"test-password"},
-        {"urls":["https://not-ice.example.test"]}
+        {"urls":"stun:single.example.test"},
+        {"urls":"https://not-ice.example.test"}
     ])).unwrap());
     let config = owner.configuration();
     assert_eq!(config.ice_transport_policy, RTCIceTransportPolicy::All);
-    assert_eq!(config.ice_servers.len(), 2);
+    assert_eq!(config.ice_servers.len(), 3);
     assert_eq!(
         config.ice_servers[0].urls,
         ["stun:stun.example.test", "stuns:stun.example.test"]
@@ -46,6 +47,7 @@ fn v3_07_credentials_and_direct_candidates_survive_configuration() {
     assert_eq!(turn.urls, urls);
     assert_eq!(turn.username, "viewer");
     assert_eq!(turn.credential, "test-password");
+    assert_eq!(config.ice_servers[2].urls, ["stun:single.example.test"]);
 }
 #[tokio::test]
 async fn pr_sctp_tail_loss_still_waits_for_t3() {
@@ -113,4 +115,50 @@ async fn pr_sctp_tail_loss_still_waits_for_t3() {
     assert_eq!(kind, 192);
     assert!(when - first >= Duration::from_millis(990));
     bridge.abort();
+}
+
+#[test]
+fn restart_while_gathering_returns_the_error_for_the_current_attempt() {
+    let error = webrtc::Error::Ice(webrtc::ice::Error::ErrRestartWhenGathering);
+    assert_eq!(
+        negotiation_error(Ok(Err(error.into()))).to_string(),
+        "ice_restart_while_gathering"
+    );
+}
+
+#[tokio::test]
+async fn an_old_close_cannot_retire_a_new_generation() {
+    let owner = RemoteP2pTransport::new(MediaStore::new());
+    let lane = Arc::new(tokio::sync::Mutex::new(ClientPeer::default()));
+    lane.lock().await.active = Some(Peer {
+        generation: 2,
+        revision: 1,
+        connection: owner.create_peer("a").await.unwrap(),
+        answer: String::new(),
+    });
+    owner.peers.lock().unwrap().insert("a".into(), lane.clone());
+    owner
+        .handle_signal(
+            "a",
+            RemoteP2pSignal::Close {
+                generation: 1,
+                revision: 9,
+            },
+            || panic!("retired live playback"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lane.lock().await.active.as_ref().unwrap().generation, 2);
+    owner
+        .handle_signal(
+            "a",
+            RemoteP2pSignal::Close {
+                generation: 2,
+                revision: 1,
+            },
+            || {},
+        )
+        .await
+        .unwrap();
+    assert!(lane.lock().await.active.is_none());
 }
