@@ -325,6 +325,36 @@ fn legacy_remote_settings_gain_one_stable_hidden_host_identity() {
 }
 
 #[test]
+fn peer_state_without_ice_servers_preserves_the_greeted_configuration() {
+    let transport = RemoteP2pTransport::new(MediaStore::new());
+    let parse = |text| serde_json::from_str::<RemoteRelayInbound>(text).unwrap();
+    let RemoteRelayInbound::Hello { ice_servers, .. } = parse(
+        r#"{"kind":"hello","role":"host","code":"TEST","iceServers":[{"urls":"stun:stun.example.test"},{"urls":"turn:turn.example.test?transport=udp","username":"host","credential":"test-password"}]}"#,
+    ) else {
+        panic!("expected hello");
+    };
+    apply_relay_ice_servers(&transport, Some(ice_servers));
+    for (text, size) in [
+        (r#"{"kind":"peer_state","clientConnected":true}"#, 2),
+        (
+            r#"{"kind":"peer_state","clientConnected":true,"iceServers":[]}"#,
+            0,
+        ),
+    ] {
+        let RemoteRelayInbound::PeerState { ice_servers, .. } = parse(text) else {
+            panic!("expected peer_state");
+        };
+        apply_relay_ice_servers(&transport, ice_servers);
+        let config = transport.configuration();
+        assert_eq!(config.ice_servers.len(), size);
+        if size != 0 {
+            assert_eq!(config.ice_servers[1].username, "host");
+            assert_eq!(config.ice_servers[1].credential, "test-password");
+        }
+    }
+}
+
+#[test]
 fn relay_authentication_messages_preserve_ownership_coordinates() {
     let challenge: RemoteRelayInbound =
         serde_json::from_str(r#"{"kind":"host_challenge","nonce":"abc","expiresAt":99}"#).unwrap();

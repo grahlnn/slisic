@@ -206,7 +206,7 @@ impl RemoteP2pTransport {
             })
             .collect();
     }
-    fn configuration(&self) -> RTCConfiguration {
+    pub(super) fn configuration(&self) -> RTCConfiguration {
         RTCConfiguration {
             ice_servers: self
                 .servers

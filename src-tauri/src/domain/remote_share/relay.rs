@@ -41,6 +41,10 @@ impl SignalLanes {
             while let Ok(Some(job)) = timeout(Duration::from_secs(60), rx.recv()).await {
                 job.await;
             }
+            rx.close();
+            while let Ok(job) = rx.try_recv() {
+                job.await;
+            }
         });
     }
 }
@@ -72,8 +76,7 @@ pub(super) enum RemoteRelayInbound {
     },
     PeerState {
         client_connected: bool,
-        #[serde(default)]
-        ice_servers: Vec<RemoteIceServer>,
+        ice_servers: Option<Vec<RemoteIceServer>>,
     },
     RpcRequest {
         id: String,
@@ -360,11 +363,11 @@ async fn handle_remote_relay_message(
                     );
                 }
             }
-            runtime.p2p_transport.update_ice_servers(ice_servers);
+            apply_relay_ice_servers(&runtime.p2p_transport, Some(ice_servers));
             return None;
         }
         RemoteRelayInbound::PeerState { ice_servers, .. } => {
-            runtime.p2p_transport.update_ice_servers(ice_servers);
+            apply_relay_ice_servers(&runtime.p2p_transport, ice_servers);
             return None;
         }
         RemoteRelayInbound::RpcRequest {
@@ -405,6 +408,15 @@ async fn handle_remote_relay_message(
         })
         .to_string()
     }))
+}
+
+pub(super) fn apply_relay_ice_servers(
+    transport: &RemoteP2pTransport,
+    servers: Option<Vec<RemoteIceServer>>,
+) {
+    if let Some(servers) = servers {
+        transport.update_ice_servers(servers);
+    }
 }
 
 pub(super) fn relay_pong() -> serde_json::Value {
