@@ -742,7 +742,10 @@ fn close_peer(
 async fn close_connection(connection: &RTCPeerConnection) -> webrtc::error::Result<()> {
     // ICE 0.17 can add late gathered sockets after its agent has closed.
     if connection.ice_gathering_state() == RTCIceGatheringState::Gathering {
-        connection.gathering_complete_promise().await.recv().await;
+        let _ = tokio::time::timeout(Duration::from_secs(15), async {
+            connection.gathering_complete_promise().await.recv().await
+        })
+        .await;
     }
     connection.close().await
 }
