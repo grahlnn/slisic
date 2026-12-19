@@ -4,8 +4,10 @@ use serde::Deserialize;
 // Canonical wire constants. The viewer imports a checked snapshot of these values.
 pub(super) const CHANNEL: &str = "slisic.media.v3";
 pub(super) const MAGIC: u32 = 0x534c4832;
+pub(super) const PROBE_MAGIC: u32 = 0x534c5031;
+pub(super) const PROBE_SDP: &str = "a=x-slisic-probe:1";
 pub(super) const HEADER: usize = 20;
-pub(super) const PAYLOAD: usize = 1180;
+pub(super) const PAYLOAD: usize = 1080;
 pub(super) const EOF: u8 = 1;
 pub(super) const PARITY: u8 = 2;
 pub(super) const SEGMENT_MS: u32 = 2048;

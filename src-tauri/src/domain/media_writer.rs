@@ -1,5 +1,5 @@
 use super::{
-    media_wire::{Asset, HEADER, PAYLOAD, Request, Segment},
+    media_wire::{Asset, HEADER, PAYLOAD, PROBE_MAGIC, Request, Segment},
     remote_media::{Key, MediaStore},
 };
 use bytes::Bytes;
@@ -31,6 +31,21 @@ impl Scheduler {
         self.fresh.insert((s.track, s.seg, id), None);
         true
     }
+    fn replay(&mut self, store: &MediaStore, id: u32, segment: Segment) -> bool {
+        let Some(&(_, previous, key, loss)) = self.history.iter().find(|h| h.0 == id) else {
+            return false;
+        };
+        let deadline = (segment.track, segment.seg, id);
+        if previous == segment
+            && self.fresh.len() < MAX_REQUESTS
+            && !self.fresh.contains_key(&deadline)
+            && let Some(body) = store.cached(key, segment.init)
+        {
+            self.fresh
+                .insert(deadline, Some((Asset::new(body, loss), 0)));
+        }
+        true
+    }
     fn complete(&mut self, id: u32, s: Segment, result: anyhow::Result<(Key, Bytes)>, loss: f32) {
         let deadline = (s.track, s.seg, id);
         let Some(slot) = self.fresh.get_mut(&deadline) else {
@@ -60,7 +75,15 @@ impl Scheduler {
             && (missing.last().copied().unwrap() as usize) < asset.data
             && self.repairs.len() < MAX_REQUESTS
         {
-            self.repairs.push_back((id, asset, missing.into()));
+            if let Some((_, _, queued)) = self.repairs.iter_mut().find(|repair| repair.0 == id) {
+                for seq in missing {
+                    if !queued.contains(&seq) {
+                        queued.push_back(seq);
+                    }
+                }
+            } else {
+                self.repairs.push_back((id, asset, missing.into()));
+            }
         }
     }
     fn ready(&self) -> bool {
@@ -99,7 +122,17 @@ impl Scheduler {
 
 pub(super) fn attach(channel: Arc<RTCDataChannel>, client: String, store: Arc<MediaStore>) {
     let (tx, requests) = mpsc::channel::<Request>(MAX_REQUESTS);
+    let echo = Arc::downgrade(&channel);
     channel.on_message(Box::new(move |message| {
+        if !message.is_string
+            && message.data.len() == 8
+            && message.data.starts_with(&PROBE_MAGIC.to_be_bytes())
+            && let Some(channel) = echo.upgrade()
+        {
+            return Box::pin(async move {
+                let _ = channel.send(&message.data).await;
+            });
+        }
         if message.is_string && message.data.len() <= 4096 {
             if let Ok(request) = serde_json::from_slice(&message.data) {
                 let _ = tx.try_send(request);
@@ -154,7 +187,7 @@ async fn write_media(
             }
             request = requests.recv() => match request {
                 Some(Request::Get { id, segment, loss })
-                    if jobs.len() < MAX_REQUESTS && scheduler.reserve(id, segment) =>
+                    if !scheduler.replay(&store, id, segment) && jobs.len() < MAX_REQUESTS && scheduler.reserve(id, segment) =>
                 {
                     let store = store.clone();
                     let client = client.clone();

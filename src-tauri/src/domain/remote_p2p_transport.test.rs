@@ -143,6 +143,7 @@ async fn an_old_close_cannot_retire_a_new_generation() {
             RemoteP2pSignal::Close {
                 generation: 1,
                 revision: 9,
+                preserve_playback: false,
             },
             || panic!("retired live playback"),
         )
@@ -155,10 +156,117 @@ async fn an_old_close_cannot_retire_a_new_generation() {
             RemoteP2pSignal::Close {
                 generation: 2,
                 revision: 1,
+                preserve_playback: false,
             },
             || {},
         )
         .await
         .unwrap();
     assert!(lane.lock().await.active.is_none());
+}
+
+#[tokio::test]
+async fn successive_replacements_and_terminal_retirement_close_every_connection() {
+    let owner = RemoteP2pTransport::new(MediaStore::new());
+    let mut lane = ClientPeer::default();
+    let mut previous = None;
+    for generation in 1..=5 {
+        let connection = owner.create_peer("viewer").await.unwrap();
+        let closing = lane.replace_peer(
+            "viewer",
+            Peer {
+                generation,
+                revision: 1,
+                connection: connection.clone(),
+                answer: String::new(),
+            },
+        );
+        if let Some(old) = previous.replace(connection) {
+            assert!(
+                lane.retire_attempt("viewer", (generation - 1, 1), "terminal")
+                    .is_none()
+            );
+            closing.unwrap().await.unwrap();
+            assert_eq!(old.connection_state(), RTCPeerConnectionState::Closed);
+        }
+    }
+    let now = tokio::time::Instant::now();
+    let reason = retire_reason(
+        &mut None,
+        RTCIceConnectionState::Failed,
+        RTCPeerConnectionState::Connecting,
+        now,
+    )
+    .unwrap();
+    lane.retire_attempt("viewer", (5, 1), reason)
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(lane.active.is_none());
+    assert_eq!(lane.retired, (5, 1));
+    assert_eq!(
+        previous.unwrap().connection_state(),
+        RTCPeerConnectionState::Closed
+    );
+}
+
+#[tokio::test]
+async fn disconnected_lease_ignores_brief_outages_and_closes_without_signal() {
+    let owner = RemoteP2pTransport::new(MediaStore::new());
+    let connection = owner.create_peer("viewer").await.unwrap();
+    let mut lane = ClientPeer::default();
+    lane.replace_peer(
+        "viewer",
+        Peer {
+            generation: 1,
+            revision: 2,
+            connection: connection.clone(),
+            answer: String::new(),
+        },
+    );
+    let mut disconnected = None;
+    let now = tokio::time::Instant::now();
+    let lost = RTCIceConnectionState::Disconnected;
+    let connected = RTCPeerConnectionState::Connected;
+    assert!(retire_reason(&mut disconnected, lost, connected, now).is_none());
+    let later = now + DISCONNECTED_LEASE;
+    assert!(
+        retire_reason(
+            &mut disconnected,
+            RTCIceConnectionState::Connected,
+            connected,
+            later
+        )
+        .is_none()
+    );
+    assert!(retire_reason(&mut disconnected, lost, connected, later).is_none());
+    let reason = retire_reason(
+        &mut disconnected,
+        lost,
+        connected,
+        later + DISCONNECTED_LEASE,
+    )
+    .unwrap();
+    lane.retire_attempt("viewer", (1, 2), reason)
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(lane.active.is_none());
+    assert_eq!(
+        connection.connection_state(),
+        RTCPeerConnectionState::Closed
+    );
+}
+
+#[tokio::test]
+async fn warning_does_not_cancel_inflight_close() {
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    let (warning, warned) = tokio::sync::oneshot::channel();
+    let cleanup = tokio::spawn(await_close(blocked, Duration::from_millis(1), || {
+        warning.send(()).unwrap();
+    }));
+    warned.await.unwrap();
+    assert!(!cleanup.is_finished());
+    release.send(42).unwrap();
+    assert_eq!(cleanup.await.unwrap().unwrap(), 42);
 }

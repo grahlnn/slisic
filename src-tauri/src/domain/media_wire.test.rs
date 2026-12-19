@@ -27,7 +27,7 @@ fn fec_thresholds_and_mtu() {
     assert_eq!(redundancy(100, 0.05), 16);
     assert_eq!(redundancy(100, 0.4), 28);
     assert_eq!(MAX_DATA + redundancy(MAX_DATA, 1.), 255);
-    assert_eq!(HEADER + PAYLOAD, 1200);
+    assert_eq!(HEADER + PAYLOAD, 1100);
 }
 #[test]
 fn parse_viewer_request() {
@@ -49,7 +49,7 @@ fn parse_viewer_request() {
     ));
 }
 
-const LARGE_SHA256: &str = "0b7dab615bb75de7e68cf5b93e579da0b933cf307d7180e2506aaaadea5140c8";
+const LARGE_SHA256: &str = "0e17a4a19edcae8c32558075c8b9795f8231bc3993c80b52ff79a90654ce78fa";
 
 #[test]
 fn slh2_large_vector() {
@@ -60,8 +60,9 @@ fn slh2_large_vector() {
     let stream = (0..7)
         .flat_map(|seq| asset.frame(42, seq, false, seq == 6))
         .collect::<Vec<_>>();
-    assert_eq!(hex::encode(Sha256::digest(&stream)), LARGE_SHA256);
     if std::env::var_os("SLH2_EXPORT_VECTOR").is_some() {
-        println!("SLH2_VECTOR={}", hex::encode(stream));
+        println!("SLH2_VECTOR={}", hex::encode(&stream));
+    } else {
+        assert_eq!(hex::encode(Sha256::digest(&stream)), LARGE_SHA256);
     }
 }
