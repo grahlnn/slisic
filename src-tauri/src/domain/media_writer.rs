@@ -1,5 +1,5 @@
 use super::{
-    media_wire::{Asset, HEADER, PAYLOAD, PROBE_MAGIC, Request, Segment},
+    media_wire::{Asset, FragmentError, HEADER, PAYLOAD, PROBE_MAGIC, Request, Segment},
     remote_media::{Key, MediaStore},
 };
 use bytes::Bytes;
@@ -46,20 +46,28 @@ impl Scheduler {
         }
         true
     }
-    fn complete(&mut self, id: u32, s: Segment, result: anyhow::Result<(Key, Bytes)>, loss: f32) {
+    fn complete(
+        &mut self,
+        id: u32,
+        s: Segment,
+        result: Result<(Key, Bytes), FragmentError>,
+        loss: f32,
+    ) -> Option<FragmentError> {
         let deadline = (s.track, s.seg, id);
-        let Some(slot) = self.fresh.get_mut(&deadline) else {
-            return;
-        };
-        let Ok((key, body)) = result else {
-            self.fresh.remove(&deadline);
-            return;
+        let slot = self.fresh.get_mut(&deadline)?;
+        let (key, body) = match result {
+            Ok(fragment) => fragment,
+            Err(error) => {
+                self.fresh.remove(&deadline);
+                return Some(error);
+            }
         };
         *slot = Some((Asset::new(body, loss), 0));
         if self.history.len() == MAX_REQUESTS {
             self.history.pop_front();
         }
         self.history.push_back((id, s, key, loss));
+        None
     }
     fn nack(&mut self, store: &MediaStore, id: u32, mut missing: Vec<u16>) {
         let Some(&(_, s, key, loss)) = self.history.iter().find(|h| h.0 == id) else {
@@ -183,7 +191,10 @@ async fn write_media(
             biased;
             _ = closed.notified() => break,
             Some((id, s, result, loss)) = jobs.next(), if !jobs.is_empty() => {
-                scheduler.complete(id, s, result, loss)
+                if let Some(error) = scheduler.complete(id, s, result, loss) {
+                    tracing::warn!(client_id = client, req_id = id, epoch = s.epoch, track = s.track, seg = s.seg, rate = s.rate, code = error.code(), "remote fragment failed");
+                    let _ = tokio::time::timeout(Duration::from_secs(10), channel.send_text(error.response(id))).await;
+                }
             }
             request = requests.recv() => match request {
                 Some(Request::Get { id, segment, loss })

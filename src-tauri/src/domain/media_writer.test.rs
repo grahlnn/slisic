@@ -95,3 +95,33 @@ fn v3_03_repeat_nacks_reuse_history_until_cancel_or_eviction() {
     q.nack(&store, 2, vec![1]);
     assert!(q.pop().is_none());
 }
+
+#[test]
+fn failure_replies_release_the_edf_slot_and_preserve_the_request_id() {
+    let mut queue = Scheduler::default();
+    let segment = Segment {
+        epoch: 1,
+        track: 1,
+        seg: 2,
+        rate: 64,
+        init: false,
+    };
+    for (error, code) in [
+        (FragmentError::Stale, "stale"),
+        (FragmentError::Busy, "busy"),
+        (FragmentError::EncodeError, "encode_error"),
+        (FragmentError::InvalidSegment, "invalid_segment"),
+    ] {
+        assert!(queue.reserve(7, segment));
+        let reply = queue
+            .complete(7, segment, Err(error), 0.)
+            .unwrap()
+            .response(7);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reply).unwrap(),
+            serde_json::json!({"type": "fragment_error", "id": 7, "code": code})
+        );
+        assert!(queue.fresh.is_empty());
+        assert!(queue.complete(7, segment, Err(error), 0.).is_none());
+    }
+}

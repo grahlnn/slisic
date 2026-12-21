@@ -357,3 +357,96 @@ async fn continuous_store_and_warm_tier_switches_preserve_pcm_and_reap_encoders(
     assert!(store.cache.lock().unwrap().streams.is_empty());
     eprintln!("all {ENCODERS} process permits returned after tier switches and store close");
 }
+
+#[tokio::test]
+async fn compressed_audio_with_discontinuous_pts_keeps_the_sample_grid() {
+    let ffmpeg = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|dir| dir.join("slisic/bin/ffmpeg.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| "ffmpeg".into());
+    for (name, hz, options) in [
+        ("vbr.mp3", 44100, &["-q:a", "2"][..]),
+        ("plain.m4a", 44100, &[][..]),
+        (
+            "offset.m4a",
+            44100,
+            &[
+                "-af",
+                r"asetpts=PTS+0.4/TB+gte(T\,2)*0.03/TB+gte(T\,4)*0.03/TB",
+            ][..],
+        ),
+        ("offset.opus", 48000, &["-af", "asetpts=PTS+0.4/TB"][..]),
+        ("plain.flac", 48000, &[][..]),
+    ] {
+        let file = ProbeFile(
+            std::env::temp_dir().join(format!("slisic-grid-{}-{name}", std::process::id())),
+        );
+        let output = Command::new(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency=440:sample_rate={hz}:duration=8.2"),
+            ])
+            .args(options)
+            .arg(&file.0)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{name}: {:?}", output.stderr);
+        let source = Source {
+            ffmpeg_path: ffmpeg.clone(),
+            file_path: file.0.clone(),
+            start_ms: 0,
+            end_ms: 8250,
+            gain_db: 0.0,
+        };
+        let mut continuous = Vec::new();
+        let mut switched = Vec::new();
+        for start in [0, 2] {
+            let mut encoder = Encoder::start(&source, start, RATES[0]).unwrap();
+            assert_eq!(encoder.origin, start.saturating_sub(1));
+            encoder.read_init().await.unwrap();
+            let mut output = encoder.init.to_vec();
+            for index in start..source.segments() {
+                let part = encoder
+                    .next(index)
+                    .await
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                assert_eq!(
+                    fragment_time(&part).unwrap().1,
+                    u64::from(index) * SEGMENT_SAMPLES,
+                    "{name}"
+                );
+                if start == 0 && index < 2 {
+                    switched.extend_from_slice(&part);
+                }
+                output.extend_from_slice(&part);
+            }
+            encoder.finish().await.unwrap();
+            if start == 0 {
+                continuous = output;
+                switched.splice(..0, encoder.init.iter().copied());
+            } else {
+                switched.extend_from_slice(&output[encoder.init.len()..]);
+            }
+        }
+        for stream in [continuous, switched] {
+            let samples = pcm(&ffmpeg, stream).await;
+            assert!(samples.len() >= 8250 * 48, "{name}");
+            for seg in 1..source.segments() {
+                let at = seg as usize * SEGMENT_SAMPLES as usize;
+                let before = rms(&samples[at - 240..at]);
+                let after = rms(&samples[at..at + 240]);
+                assert!(
+                    after > 0.01 && after / before > 0.75,
+                    "{name}/{seg}: {before} -> {after}"
+                );
+            }
+        }
+    }
+}

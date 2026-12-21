@@ -12,8 +12,28 @@ pub(super) const EOF: u8 = 1;
 pub(super) const PARITY: u8 = 2;
 pub(super) const SEGMENT_MS: u32 = 2048;
 pub(super) const RATES: [u32; 4] = [64, 96, 128, 192];
+pub(super) const FRAGMENT_ERROR: &str = "fragment_error";
+pub(super) const FRAGMENT_ERRORS: [&str; 4] = ["stale", "busy", "encode_error", "invalid_segment"];
 pub(super) const FIELD: u16 = 0x11d;
 pub(super) const MAX_DATA: usize = 199; // 199 + ceil(199 * 0.28) = 255.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FragmentError {
+    Stale,
+    Busy,
+    EncodeError,
+    InvalidSegment,
+}
+
+impl FragmentError {
+    pub fn code(self) -> &'static str {
+        FRAGMENT_ERRORS[self as usize]
+    }
+
+    pub fn response(self, id: u32) -> String {
+        serde_json::json!({ "type": FRAGMENT_ERROR, "id": id, "code": self.code() }).to_string()
+    }
+}
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]

@@ -1,4 +1,4 @@
-use super::media_wire::{MAX_DATA, PAYLOAD, RATES, SEGMENT_MS, Segment};
+use super::media_wire::{FragmentError, MAX_DATA, PAYLOAD, RATES, SEGMENT_MS, Segment};
 use super::player::model::PlaybackTrack;
 use crate::utils::binaries::{ManagedBinary, acquire_managed_binary_usage};
 use anyhow::{Result, anyhow, ensure};
@@ -293,15 +293,24 @@ impl MediaStore {
             .unwrap_or_else(|e| e.into_inner())
             .get(key, init)
     }
-    pub async fn fetch(self: &Arc<Self>, client: &str, s: Segment) -> Result<(Key, Bytes)> {
-        ensure!(RATES.contains(&s.rate), "invalid bitrate");
+    pub async fn fetch(
+        self: &Arc<Self>,
+        client: &str,
+        s: Segment,
+    ) -> std::result::Result<(Key, Bytes), FragmentError> {
+        if !RATES.contains(&s.rate) {
+            return Err(FragmentError::InvalidSegment);
+        }
         let (key, part) = {
             let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let (_, p) = sessions
                 .get(client)
                 .filter(|session| session.epoch == s.epoch)
                 .and_then(|session| session.tracks.iter().find(|(e, _)| e.index == s.track))
-                .ok_or_else(|| anyhow!("stale track"))?;
+                .ok_or(FragmentError::Stale)?;
+            if s.seg >= p.source.segments() {
+                return Err(FragmentError::InvalidSegment);
+            }
             let key = Key(p.key, s.seg, s.rate);
             let shared = sessions
                 .values()
@@ -314,11 +323,15 @@ impl MediaStore {
                 Consumer::Exclusive
             };
             let part = self
-                .request(p, key, s.init, consumer)?
-                .ok_or_else(|| anyhow!("remote audio encoders busy"))?;
+                .request(p, key, s.init, consumer)
+                .map_err(|_| FragmentError::EncodeError)?
+                .ok_or(FragmentError::Busy)?;
             (key, part)
         };
-        Ok((key, self.wait(key, s.init, part).await?))
+        self.wait(key, s.init, part).await.map(|body| (key, body)).map_err(|error| {
+            tracing::warn!(asset = key.0, track = s.track, seg = s.seg, rate = s.rate, %error, "remote AAC fetch failed");
+            FragmentError::EncodeError
+        })
     }
     fn request(
         self: &Arc<Self>,
@@ -411,7 +424,12 @@ impl MediaStore {
             if let Err(error) =
                 Self::encode_stream(store, &source, key, requested, progress, stopped).await
             {
-                log::warn!("remote AAC stream ended: {error}");
+                if let Some(time) = error.downcast_ref::<FragmentTimeMismatch>() {
+                    tracing::warn!(asset, seg = time.seg, rate, origin = time.origin,
+                        local_tfdt = time.local, expected_tfdt = time.expected, %error);
+                } else {
+                    tracing::warn!(asset, seg, rate, origin = seg.saturating_sub(1), %error, "remote AAC stream ended");
+                }
             }
         });
         Ok(Some(Fragment::Pending(ready)))
@@ -497,6 +515,24 @@ impl Source {
     }
 }
 
+#[derive(Debug)]
+struct FragmentTimeMismatch {
+    seg: u32,
+    origin: u32,
+    local: u64,
+    expected: u64,
+}
+
+impl std::fmt::Display for FragmentTimeMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "unexpected AAC fragment time: seg={} origin={} local_tfdt={} expected_tfdt={}",
+            self.seg, self.origin, self.local, self.expected
+        )
+    }
+}
+
 struct Encoder {
     child: tokio::process::Child,
     pipe: tokio::process::ChildStdout,
@@ -512,8 +548,9 @@ impl Encoder {
         let origin = seg.saturating_sub(1);
         let start = s.start_ms + origin * SEGMENT_MS;
         let duration = s.end_ms - start;
+        // After resampling, count decoded PCM samples before AAC framing.
         let filter = format!(
-            "volume={}dB,aresample={HZ},apad=whole_dur={duration}ms",
+            "volume={}dB,aresample={HZ},asetpts=N/SR/TB,apad=whole_dur={duration}ms",
             s.gain_db
         );
         let usage = acquire_managed_binary_usage(ManagedBinary::Ffmpeg, "remote-media");
@@ -583,7 +620,7 @@ impl Encoder {
         read_box(&mut self.pipe, b"moov", &mut init).await?;
         self.init = init.freeze();
         if self.discard {
-            self.read_fragment().await?;
+            self.next(self.origin).await?;
         }
         Ok(())
     }
@@ -601,10 +638,15 @@ impl Encoder {
         let mut part = self.read_fragment().await?;
         let (at, local) = fragment_time(&part)?;
         let global = local + u64::from(self.origin) * SEGMENT_SAMPLES;
-        ensure!(
-            global == u64::from(index) * SEGMENT_SAMPLES,
-            "unexpected AAC fragment time"
-        );
+        let expected = u64::from(index - self.origin) * SEGMENT_SAMPLES;
+        if local != expected {
+            return Err(anyhow::Error::msg(FragmentTimeMismatch {
+                seg: index,
+                origin: self.origin,
+                local,
+                expected,
+            }));
+        }
         if global != local {
             part[at..at + 8].copy_from_slice(&global.to_be_bytes());
         }

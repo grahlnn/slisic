@@ -127,6 +127,93 @@ fn restart_while_gathering_returns_the_error_for_the_current_attempt() {
 }
 
 #[tokio::test]
+async fn restart_offer_waits_for_gathering_and_reuses_the_peer() {
+    use webrtc::api::setting_engine::SettingEngine;
+    use webrtc::util::vnet::net::{Net, NetConfig};
+
+    let mut settings = SettingEngine::default();
+    settings.set_vnet(Some(Arc::new(Net::new(Some(NetConfig {
+        static_ips: vec!["10.0.0.1".into()],
+        ..Default::default()
+    })))));
+    let api = APIBuilder::new().with_setting_engine(settings).build();
+    let connection = Arc::new(
+        api.new_peer_connection(RTCConfiguration::default())
+            .await
+            .unwrap(),
+    );
+    let viewer = api
+        .new_peer_connection(RTCConfiguration::default())
+        .await
+        .unwrap();
+    viewer.create_data_channel(CHANNEL, None).await.unwrap();
+    let initial = viewer.create_offer(None).await.unwrap();
+    let restart_sdp = initial
+        .sdp
+        .lines()
+        .map(|line| {
+            if line.starts_with("a=ice-ufrag:") {
+                "a=ice-ufrag:restart"
+            } else if line.starts_with("a=ice-pwd:") {
+                "a=ice-pwd:restartcredential0000000"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\r\n")
+        + "\r\n";
+    connection.set_remote_description(initial).await.unwrap();
+    let answer = connection.create_answer(None).await.unwrap();
+    let owner = RemoteP2pTransport::new(MediaStore::new());
+    let (tx, mut frames) = tokio::sync::mpsc::unbounded_channel();
+    owner.set_relay_events(tx);
+    let lane = Arc::new(tokio::sync::Mutex::new(ClientPeer {
+        active: Some(Peer {
+            generation: 1,
+            revision: 1,
+            connection: connection.clone(),
+            answer: answer.sdp.clone(),
+        }),
+        ..Default::default()
+    }));
+    owner
+        .peers
+        .lock()
+        .unwrap()
+        .insert("viewer".into(), lane.clone());
+
+    connection.set_local_description(answer).await.unwrap();
+    assert_eq!(
+        connection.ice_gathering_state(),
+        RTCIceGatheringState::Gathering
+    );
+    owner
+        .handle_signal(
+            "viewer",
+            RemoteP2pSignal::Offer {
+                sdp: restart_sdp,
+                generation: 1,
+                revision: 2,
+            },
+            || panic!("restart stopped playback"),
+        )
+        .await
+        .unwrap();
+    let peers = lane.lock().await;
+    let active = peers.active.as_ref().unwrap();
+    assert!(Arc::ptr_eq(&active.connection, &connection));
+    assert_eq!(active.attempt(), (1, 2));
+    assert!(
+        std::iter::from_fn(|| frames.try_recv().ok())
+            .any(|frame| frame.contains(r#""type":"answer""#))
+    );
+    drop(peers);
+    owner.close_all().await;
+    viewer.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn an_old_close_cannot_retire_a_new_generation() {
     let owner = RemoteP2pTransport::new(MediaStore::new());
     let lane = Arc::new(tokio::sync::Mutex::new(ClientPeer::default()));

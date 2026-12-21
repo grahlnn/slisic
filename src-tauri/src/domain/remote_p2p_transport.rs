@@ -392,6 +392,9 @@ impl RemoteP2pTransport {
                         );
                     }
                 }
+                if let Some(peer) = current.filter(|p| p.generation == generation) {
+                    wait_to_restart(&peer.connection, Duration::from_secs(6)).await?;
+                }
                 let remote = RTCSessionDescription::offer(sdp)?;
                 let connection = match current.filter(|p| p.generation == generation) {
                     Some(peer) => peer.connection.clone(),
@@ -417,6 +420,10 @@ impl RemoteP2pTransport {
                 let sdp = match answer {
                     Ok(Ok(sdp)) => sdp,
                     failure => {
+                        let error = negotiation_error(failure);
+                        if error.to_string() == "ice_restart_while_gathering" {
+                            return Err(error);
+                        }
                         if peers
                             .active
                             .as_ref()
@@ -427,7 +434,7 @@ impl RemoteP2pTransport {
                         peers.retired = attempt;
                         peers.closed = false;
                         close_peer(connection, id.to_owned(), attempt, "negotiation-failed");
-                        return Err(negotiation_error(failure));
+                        return Err(error);
                     }
                 };
                 peers.replace_peer(
@@ -739,14 +746,28 @@ fn close_peer(
     })
 }
 
+async fn wait_to_restart(connection: &RTCPeerConnection, limit: Duration) -> Result<()> {
+    await_gathering(connection, limit)
+        .await
+        .map_err(|_| anyhow!("ice_restart_while_gathering"))
+}
+
+async fn await_gathering(
+    connection: &RTCPeerConnection,
+    limit: Duration,
+) -> std::result::Result<(), tokio::time::error::Elapsed> {
+    if connection.ice_gathering_state() == RTCIceGatheringState::Gathering {
+        tokio::time::timeout(limit, async {
+            connection.gathering_complete_promise().await.recv().await;
+        })
+        .await?;
+    }
+    Ok(())
+}
+
 async fn close_connection(connection: &RTCPeerConnection) -> webrtc::error::Result<()> {
     // ICE 0.17 can add late gathered sockets after its agent has closed.
-    if connection.ice_gathering_state() == RTCIceGatheringState::Gathering {
-        let _ = tokio::time::timeout(Duration::from_secs(15), async {
-            connection.gathering_complete_promise().await.recv().await
-        })
-        .await;
-    }
+    let _ = await_gathering(connection, Duration::from_secs(15)).await;
     connection.close().await
 }
 
