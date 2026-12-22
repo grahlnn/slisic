@@ -11,6 +11,7 @@ import { showSimulatedUpdateReady } from "./flow/updater";
 import { useIsBarVisible } from "./flow/barVisible";
 import { useIsWindowFocus } from "./flow/windowFocus";
 import { GlassSurface } from "./components/glass/GlassSurface";
+import { useMotionPreference } from "./components/motionPreference";
 import { remoteShareCodeFeedback } from "./remoteShareCodeFeedback";
 
 interface CtrlButtonProps extends PropsWithChildren {
@@ -272,6 +273,37 @@ const RemoteShareControl = memo(function RemoteShareControlComponent() {
   );
 });
 
+const MotionPreferenceControl = memo(function MotionPreferenceControlComponent() {
+  const isVisible = useIsBarVisible();
+  const { reducedMotion, toggleReducedMotion } = useMotionPreference();
+  const Icon = reducedMotion ? icons.motionOff : icons.motion;
+
+  return (
+    <div data-tauri-drag-region={!isVisible}>
+      <button
+        type="button"
+        className={cn([
+          "rounded-md cursor-pointer h-8 w-8 flex items-center justify-center",
+          "opacity-70 hover:bg-black/5 dark:hover:bg-white/5 hover:opacity-100",
+          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:opacity-100",
+          "transition duration-300 ease-in-out",
+          !isVisible && "opacity-0 pointer-events-none",
+        ])}
+        aria-label="Pause animations"
+        aria-pressed={reducedMotion}
+        title={reducedMotion ? "Animations paused — click to resume" : "Pause animations"}
+        onClick={toggleReducedMotion}
+      >
+        <Icon
+          size={18}
+          aria-hidden="true"
+          className={cn(reducedMotion ? "text-neutral-500 dark:text-neutral-500" : undefined)}
+        />
+      </button>
+    </div>
+  );
+});
+
 type TopBarSurface = "config" | "playlist" | "spectrum" | "support";
 
 export const LeftControls = memo(function LeftControlsComponent({
@@ -317,6 +349,7 @@ export const LeftControls = memo(function LeftControlsComponent({
         />
       )}
       <RemoteShareControl />
+      <MotionPreferenceControl />
     </div>
   );
 });
