@@ -20,6 +20,7 @@ import {
   collectionTitleTextStaticClassName,
   useCollectionTitleColor,
 } from "./collectionTitle";
+import { useMotionPreference } from "./motionPreference";
 import { recordTrace } from "@/src/debug/trace";
 
 const EMPTY_TITLE_METRIC_ANCHOR = "A";
@@ -114,8 +115,9 @@ export function resolveEditableTitleCursorShouldBlink(args: {
   cursorVisible: boolean;
   isFocused: boolean;
   isNewTitle: boolean;
+  reducedMotion?: boolean;
 }) {
-  return !args.isNewTitle && args.cursorVisible && args.isFocused;
+  return !args.reducedMotion && !args.isNewTitle && args.cursorVisible && args.isFocused;
 }
 
 export function resolveEditableTitleCursorOpacityAnimation(args: {
@@ -442,6 +444,7 @@ export const EditableTitle = forwardRef<EditableTitleHandle, EditableTitleProps>
       motion: "instant",
       ready: false,
     });
+    const { reducedMotion } = useMotionPreference();
     const [cursorBlinkEpoch, setCursorBlinkEpoch] = useState(0);
     const [isFocused, setIsFocused] = useState(false);
     const [isAutoWriting, setIsAutoWriting] = useState(false);
@@ -473,6 +476,7 @@ export const EditableTitle = forwardRef<EditableTitleHandle, EditableTitleProps>
       cursorVisible,
       isFocused,
       isNewTitle,
+      reducedMotion,
     });
     const cursorOpacityAnimation = resolveEditableTitleCursorOpacityAnimation({
       cursorShouldBlink,
@@ -565,6 +569,8 @@ export const EditableTitle = forwardRef<EditableTitleHandle, EditableTitleProps>
             times: [0, 0.48, 0.5, 0.98, 1],
           },
         });
+      } else if (reducedMotion) {
+        cursorOpacityControls.set({ opacity: cursorOpacityAnimation });
       } else {
         void cursorOpacityControls.start({
           opacity: cursorOpacityAnimation,
@@ -583,6 +589,7 @@ export const EditableTitle = forwardRef<EditableTitleHandle, EditableTitleProps>
       cursorOpacityTransition,
       cursorShouldBlink,
       customCursorUsesMotionOpacity,
+      reducedMotion,
     ]);
 
     useLayoutEffect(() => {
@@ -912,9 +919,9 @@ export const EditableTitle = forwardRef<EditableTitleHandle, EditableTitleProps>
             onKeyUp={(event) => commitInputCursor(event.currentTarget)}
             onSelect={(event) => commitInputCursor(event.currentTarget)}
             className={cn(
-              "absolute inset-0 block h-full w-full resize-none overflow-hidden bg-transparent",
+              "absolute inset-0 block h-full w-full resize-none overflow-hidden rounded-sm bg-transparent focus-visible:z-30",
               inputReadOnly ? "pointer-events-none" : "pointer-events-auto cursor-text",
-              "whitespace-pre-wrap wrap-break-word text-transparent outline-none",
+              "whitespace-pre-wrap wrap-break-word text-transparent",
               titleNativeHoverEnabled
                 ? collectionTitleTextClassName
                 : collectionTitleTextStaticClassName,
@@ -1002,7 +1009,10 @@ export const EditableTitle = forwardRef<EditableTitleHandle, EditableTitleProps>
                 event.preventDefault();
               }}
               onClick={activateNewTitle}
-              className={cn("absolute inset-0 z-20 border-0 bg-transparent p-0", "cursor-default")}
+              className={cn(
+                "absolute inset-0 z-20 rounded-sm border-0 bg-transparent p-0",
+                "cursor-default",
+              )}
             />
           )}
           {focusHitSlopWidthClassName && (
