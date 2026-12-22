@@ -11,12 +11,13 @@ import { showSimulatedUpdateReady } from "./flow/updater";
 import { useIsBarVisible } from "./flow/barVisible";
 import { useIsWindowFocus } from "./flow/windowFocus";
 import { GlassSurface } from "./components/glass/GlassSurface";
+import { IconButton } from "./components/IconButton";
 import { useMotionPreference } from "./components/motionPreference";
 import { remoteShareCodeFeedback } from "./remoteShareCodeFeedback";
 
 interface CtrlButtonProps extends PropsWithChildren {
   icon?: React.ReactNode;
-  label?: string;
+  label: string;
   onClick?: () => void;
   className?: string;
   o?: string;
@@ -75,34 +76,26 @@ const CtrlButton = memo(function CtrlButtonComp({
   const isVisible = useIsBarVisible();
   return (
     <div data-tauri-drag-region={!isVisible}>
-      <button
-        type="button"
+      <IconButton
+        label={label}
+        tabIndex={isVisible ? undefined : -1}
+        aria-hidden={!isVisible || undefined}
         className={cn([
-          "rounded-md border-0 bg-transparent cursor-default h-8 flex items-center justify-center",
+          "rounded-md border-0 bg-transparent cursor-default h-8 text-current",
           p || "p-2",
           o || "opacity-60",
           "hover:bg-black/5 dark:hover:bg-white/5 hover:opacity-100",
           "focus-visible:bg-black/5 dark:focus-visible:bg-white/5 focus-visible:opacity-100",
-          "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
-          "transition duration-300 ease-in-out",
+          "duration-300 ease-in-out",
           !isVisible && "opacity-0 pointer-events-none",
           className,
         ])}
-        aria-label={label}
-        aria-hidden={!isVisible || undefined}
-        tabIndex={isVisible ? undefined : -1}
         onClick={onClick}
       >
-        <span className={cn(["flex items-center gap-1"])}>
+        <span className="flex items-center gap-1">
           <span style={{ transform: "translateZ(0)" }}>{icon}</span>
-          {/* <motion.span
-            className={cn(["text-xs trim-cap overflow-hidden", !isHovered && "w-0"])}
-            layout
-          >
-            {label}
-          </motion.span> */}
         </span>
-      </button>
+      </IconButton>
     </div>
   );
 });
@@ -212,18 +205,18 @@ const RemoteShareControl = memo(function RemoteShareControlComponent() {
           "transition duration-300 ease-in-out",
           !isVisible && "opacity-0 pointer-events-none",
         ])}
-        aria-label="Remote share"
         onPointerEnter={() => setHovered(true)}
         onPointerLeave={() => setHovered(false)}
       >
-        <button
-          type="button"
-          className="focus-ring-inset flex size-8 shrink-0 items-center justify-center rounded-md"
-          aria-label={status.enabled ? "Disable remote share" : "Enable remote share"}
+        <IconButton
+          label="Remote share"
+          pressed={status.enabled}
+          tabIndex={isVisible ? undefined : -1}
+          className="focus-ring-inset size-8 shrink-0 rounded-md text-current"
           onClick={() => void toggleEnabled()}
         >
           <RemoteShareSignalIcon enabled={status.enabled} />
-        </button>
+        </IconButton>
         <motion.div
           className="overflow-hidden"
           initial={false}

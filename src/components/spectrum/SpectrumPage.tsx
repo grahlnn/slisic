@@ -43,7 +43,8 @@ import {
 } from "./SpectrumPlaybackSession";
 import { SPECTRUM_PLAYBACK_STATUS_POLL_MS } from "./SpectrumPlaybackAction";
 import { usePageRenderFreeze } from "../usePageRenderFreeze";
-import { GlassSurface } from "../glass/GlassSurface";
+import { IconButton } from "../IconButton";
+import { resolveBackActionLabel } from "../ListConfig.back-action";
 
 const contentFadeProps = {
   initial: { opacity: 0 },
@@ -163,6 +164,8 @@ function SpectrumBackCheckIcon({ replayKey }: { replayKey: string }) {
       width="18"
       height="18"
       viewBox="0 0 18 18"
+      aria-hidden="true"
+      focusable="false"
       className={cn("absolute inset-0 block", spectrumBackIconToneClassName)}
     >
       <motion.path
@@ -192,6 +195,8 @@ function SpectrumBackArrowIcon({ replayKey }: { replayKey: string }) {
       width="18"
       height="18"
       viewBox="0 0 18 18"
+      aria-hidden="true"
+      focusable="false"
       className={cn("absolute inset-0 block rotate-90", spectrumBackIconToneClassName)}
     >
       <motion.line
@@ -802,8 +807,14 @@ export function SpectrumPage() {
     >
       <div className="relative z-20 flex flex-col">
         <motion.div {...contentFadeProps}>
-          <button
-            type="button"
+          <IconButton
+            label={resolveBackActionLabel(
+              renderData.backActionVisualState.kind === "check" && isBackActionLocked
+                ? "processing"
+                : renderData.backActionVisualState.kind,
+            )}
+            glass
+            glassClassName="inset-y-0 -left-2 right-0 z-0"
             aria-disabled={isBackActionLocked}
             onClick={(event) => {
               if (isBackActionLocked) {
@@ -815,15 +826,12 @@ export function SpectrumPage() {
               void handleBackAction();
             }}
             className={cn(
-              "group relative isolate inline-flex w-fit select-none py-2 pr-2",
+              "group w-fit py-2 pr-2",
               isBackActionLocked ? "pointer-events-none cursor-default" : "cursor-pointer",
             )}
           >
-            <GlassSurface variant="button" className="inset-y-0 -left-2 right-0 z-0" />
-            <span className="relative z-10">
-              <SpectrumBackIcon visualState={renderData.backActionVisualState} />
-            </span>
-          </button>
+            <SpectrumBackIcon visualState={renderData.backActionVisualState} />
+          </IconButton>
         </motion.div>
         <motion.div {...spectrumListExitFadeProps}>
           <SpectrumMusicVirtualList

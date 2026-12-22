@@ -34,8 +34,9 @@ import {
   collectionTitleTextRetainHoverClassName,
   useCollectionTitleRetainedHoverVisual,
 } from "./collectionTitle";
-import { resolveBackActionVisualState } from "./ListConfig.back-action";
+import { resolveBackActionLabel, resolveBackActionVisualState } from "./ListConfig.back-action";
 import { BackActionIcon } from "./ListConfig.back-action-icon";
+import { IconButton } from "./IconButton";
 import {
   ArcTrackList,
   type ArcTrackPopInsertionPlanner,
@@ -1334,8 +1335,10 @@ export function ListConfig() {
     >
       <div className={cn("relative z-20 flex shrink-0 flex-col")}>
         <motion.div {...contentFadeProps}>
-          <button
-            type="button"
+          <IconButton
+            label={resolveBackActionLabel(backActionVisualState.kind)}
+            glass
+            glassClassName="inset-y-0 -left-2 right-0 z-0"
             aria-disabled={isBackActionLocked}
             onClick={(event) => {
               if (isBackActionLocked) {
@@ -1347,16 +1350,13 @@ export function ListConfig() {
               void handleBackAction();
             }}
             className={cn(
-              "group relative isolate inline-flex w-fit select-none py-2 pr-2",
+              "group w-fit py-2 pr-2",
               isBackActionLocked ? "cursor-wait" : "cursor-pointer",
               isBackNavigationPending && "pointer-events-none",
             )}
           >
-            <GlassSurface variant="button" className="inset-y-0 -left-2 right-0 z-0" />
-            <span className="relative z-10">
-              <BackActionIcon visualState={backActionVisualState} />
-            </span>
-          </button>
+            <BackActionIcon visualState={backActionVisualState} />
+          </IconButton>
         </motion.div>
         <motion.div {...contentFadeProps} className="flex items-center gap-4">
           <RetainedConfigTitle
@@ -1375,25 +1375,23 @@ export function ListConfig() {
             onChange={handleTitleChange}
           />
           {draft?.mode === "edit" ? (
-            <button
-              type="button"
+            <IconButton
+              label="Delete playlist"
+              glass
               disabled={isDeletePending}
               onClick={() => {
                 void handleDeletePlaylistAction();
               }}
               className={cn(
-                "group relative isolate p-2 [corner-shape:squircle_squircle_squircle_squircle] rounded-[25px] transition",
+                "group p-2 [corner-shape:squircle_squircle_squircle_squircle] rounded-[25px]",
+                "text-[#737373] dark:text-[#8a8a8a] hover:text-red-600 dark:hover:text-red-500",
                 "disabled:pointer-events-none",
               )}
             >
-              <GlassSurface variant="button" className="inset-0 z-0" />
               <icons.trashXmark
-                className={cn(
-                  "relative z-10 opacity-20 transition group-hover:opacity-70 group-hover:text-red-600",
-                  isDeletePending && "opacity-70 text-red-600",
-                )}
+                className={cn("transition", isDeletePending && "text-red-600 dark:text-red-500")}
               />
-            </button>
+            </IconButton>
           ) : null}
         </motion.div>
         <motion.div {...contentFadeProps}>

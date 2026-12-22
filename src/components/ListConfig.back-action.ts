@@ -10,6 +10,17 @@ export interface BackActionVisualState {
  * Draft content changes inside the same semantic state must not retrigger
  * the path animation.
  */
+export function resolveBackActionLabel(kind: BackActionVisualKind): string {
+  switch (kind) {
+    case "check":
+      return "Save changes";
+    case "processing":
+      return "Saving changes";
+    case "back":
+      return "Back";
+  }
+}
+
 export function resolveBackActionVisualState(args: {
   hasDraftChanges: boolean;
   isImporting: boolean;

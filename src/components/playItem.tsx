@@ -254,7 +254,10 @@ export function resolvePlaybackIconLayerBox(args: {
     args.viewportWidth,
   );
   return {
-    left: Math.min(Math.max(0, args.anchorCenterX - width / 2), Math.max(0, args.viewportWidth - width)),
+    left: Math.min(
+      Math.max(0, args.anchorCenterX - width / 2),
+      Math.max(0, args.viewportWidth - width),
+    ),
     top: args.anchorBottom + PLAYBACK_ICON_LAYER_VERTICAL_GAP,
     width,
   } satisfies PlaybackIconLayerBox;
@@ -339,6 +342,7 @@ function PlayItemFn({
   const [internalActive, setInternalActive] = useState(false);
   const inactiveColorRef = useRef<string | undefined>(undefined);
   const isActive = controlledActive ?? internalActive;
+  const isToggle = controlledActive !== undefined || Boolean(activeColor);
   const isInteractive = Boolean(activeColor || onClick || onPointerDown);
   const activeResolvedColor = activeColor && isActive ? activeColor : undefined;
   const animatedColor =
@@ -352,6 +356,7 @@ function PlayItemFn({
     <motion.button
       type="button"
       aria-label={label}
+      aria-pressed={isToggle ? isActive : undefined}
       disabled={!isInteractive}
       className={cn(
         "inline-flex items-center justify-center rounded-md border-0 bg-transparent p-2 text-current",

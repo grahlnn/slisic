@@ -1,5 +1,6 @@
 import { cn } from "@/lib/utils";
 import { icons } from "@/src/assets/icons";
+import { IconButton } from "@/src/components/IconButton";
 import { Window } from "@tauri-apps/api/window";
 import type React from "react";
 import { type PropsWithChildren, useEffect, useMemo, useState } from "react";
@@ -23,9 +24,8 @@ interface WindowButtonProps extends PropsWithChildren {
 
 export function WindowButton({ className, label, onClick, icon }: WindowButtonProps) {
   return (
-    <button
-      type="button"
-      aria-label={label}
+    <IconButton
+      label={label}
       className={cn([
         "flex items-center justify-center",
         "h-6 w-6 min-h-6 min-w-6 rounded-full border-0 bg-transparent p-0",
@@ -44,7 +44,7 @@ export function WindowButton({ className, label, onClick, icon }: WindowButtonPr
       >
         {icon}
       </span>
-    </button>
+    </IconButton>
   );
 }
 
