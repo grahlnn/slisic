@@ -6,13 +6,17 @@ import {
   resolveAudioShaderPhaseSpeed,
   resolveAudioShaderRenderFrame,
   resolveSmoothedAudioShaderRenderFrame,
+  shouldContinueAudioShaderAnimation,
   type AudioShaderRenderFrame,
   type AudioShaderStyle,
   type AudioShaderTheme,
 } from "./AudioShaderBackground.model";
 import { acquireAudioVisualizationEventListener } from "@/src/flow/audioVisualization/events";
 import { resolveAudioVisualizationLiveFrame } from "@/src/flow/audioVisualization/reactivity";
-import { useAudioVisualizationSnapshot } from "@/src/flow/audioVisualization/store";
+import {
+  readAudioVisualizationSnapshot,
+  subscribeAudioVisualizationStore,
+} from "@/src/flow/audioVisualization/store";
 import { usePrefersDarkColorScheme } from "@/src/components/colorScheme";
 import { useMotionPreference } from "@/src/components/motionPreference";
 import { recordTrace } from "@/src/debug/trace";
@@ -157,11 +161,15 @@ function createAudioShaderUniforms(
   };
 }
 
-class AudioShaderRenderer {
+export class AudioShaderRenderer {
   private animationFrameId: number | null = null;
   private readonly canvas: HTMLCanvasElement;
+  private disposed = false;
+  private dprMediaQuery: MediaQueryList | null = null;
   private fragmentShader: WebGLShader | null = null;
   private gl: WebGLRenderingContext | null = null;
+  private glContextLost = false;
+  private lastCssSize: { width: number; height: number } | null = null;
   private positionBuffer: WebGLBuffer | null = null;
   private program: WebGLProgram | null = null;
   private resizeObserver: ResizeObserver | null = null;
@@ -175,15 +183,22 @@ class AudioShaderRenderer {
     canvas: HTMLCanvasElement,
     private readonly readFrame: () => AudioShaderRenderFrame,
     private readonly readTheme: () => AudioShaderTheme,
-    private readonly readReducedMotion: () => boolean,
+    private readonly readReducedMotion: () => boolean = () => false,
   ) {
     this.canvas = canvas;
+    this.canvas.addEventListener("webglcontextlost", this.handleContextLost, false);
+    this.canvas.addEventListener("webglcontextrestored", this.handleContextRestored, false);
     this.initialize();
   }
 
   destroy() {
+    this.disposed = true;
     this.cancelScheduledFrame();
     this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.detachDevicePixelRatioListener();
+    this.canvas.removeEventListener("webglcontextlost", this.handleContextLost, false);
+    this.canvas.removeEventListener("webglcontextrestored", this.handleContextRestored, false);
 
     if (this.gl && this.positionBuffer) {
       this.gl.deleteBuffer(this.positionBuffer);
@@ -197,10 +212,24 @@ class AudioShaderRenderer {
     if (this.gl && this.fragmentShader) {
       this.gl.deleteShader(this.fragmentShader);
     }
+    this.gl = null;
+    this.program = null;
+    this.uniforms = null;
+    this.positionBuffer = null;
+    this.vertexShader = null;
+    this.fragmentShader = null;
+    this.lastCssSize = null;
   }
 
   wake() {
-    if (document.visibilityState !== "visible") {
+    if (
+      this.disposed ||
+      this.glContextLost ||
+      document.visibilityState !== "visible" ||
+      !this.gl ||
+      !this.program ||
+      !this.uniforms
+    ) {
       return;
     }
 
@@ -243,7 +272,66 @@ class AudioShaderRenderer {
     }
   }
 
+  private handleContextLost = (event: Event) => {
+    event.preventDefault();
+    if (this.disposed) {
+      return;
+    }
+
+    this.glContextLost = true;
+    this.cancelScheduledFrame();
+    this.gl = null;
+    this.program = null;
+    this.uniforms = null;
+    this.positionBuffer = null;
+    this.vertexShader = null;
+    this.fragmentShader = null;
+  };
+
+  private handleContextRestored = () => {
+    if (this.disposed) {
+      return;
+    }
+
+    this.glContextLost = false;
+    this.initialize();
+  };
+
+  private detachDevicePixelRatioListener() {
+    if (!this.dprMediaQuery) {
+      return;
+    }
+
+    this.dprMediaQuery.removeEventListener("change", this.handleDevicePixelRatioChange);
+    this.dprMediaQuery = null;
+  }
+
+  private attachDevicePixelRatioListener() {
+    this.detachDevicePixelRatioListener();
+    if (this.disposed || typeof window.matchMedia !== "function") {
+      return;
+    }
+
+    const query = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    query.addEventListener("change", this.handleDevicePixelRatioChange);
+    this.dprMediaQuery = query;
+  }
+
+  private handleDevicePixelRatioChange = () => {
+    if (this.disposed) {
+      return;
+    }
+
+    this.attachDevicePixelRatioListener();
+    this.resize(this.lastCssSize ?? undefined);
+    this.wake();
+  };
+
   private initialize() {
+    if (this.disposed || this.glContextLost) {
+      return;
+    }
+
     const gl = this.canvas.getContext("webgl", {
       alpha: false,
       antialias: false,
@@ -293,47 +381,78 @@ class AudioShaderRenderer {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
-    this.resizeObserver = new ResizeObserver(() => {
-      this.resize();
-      if (this.readReducedMotion()) {
-        this.drawFrame(false);
-      }
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      const contentRect = entry?.contentRect;
+      this.resize(
+        contentRect ? { width: contentRect.width, height: contentRect.height } : undefined,
+      );
+      this.wake();
     });
     this.resizeObserver.observe(this.canvas);
+    this.attachDevicePixelRatioListener();
     this.resize();
     this.wake();
   }
 
-  private resize() {
-    if (!this.gl || !this.uniforms) {
+  private resize(size?: { width: number; height: number }) {
+    if (this.disposed || this.glContextLost || !this.gl || !this.program || !this.uniforms) {
       return;
     }
 
-    const rect = this.canvas.getBoundingClientRect();
+    const cssSize = size ?? this.canvas.getBoundingClientRect();
+    this.lastCssSize = { width: cssSize.width, height: cssSize.height };
     const ratio = resolveAudioShaderDevicePixelRatio(window.devicePixelRatio);
-    const width = Math.max(1, Math.floor(rect.width * ratio));
-    const height = Math.max(1, Math.floor(rect.height * ratio));
+    const width = Math.max(1, Math.floor(cssSize.width * ratio));
+    const height = Math.max(1, Math.floor(cssSize.height * ratio));
 
     if (this.canvas.width !== width || this.canvas.height !== height) {
       this.canvas.width = width;
       this.canvas.height = height;
     }
 
-    this.gl.viewport(0, 0, width, height);
-    this.gl.uniform2f(this.uniforms.resolution, width, height);
-  }
-
-  private scheduleNextDraw() {
-    if (document.visibilityState !== "visible" || this.readReducedMotion()) {
+    if (typeof this.gl.isContextLost === "function" && this.gl.isContextLost()) {
+      this.handleContextLost(new Event("webglcontextlost"));
       return;
     }
 
-    this.animationFrameId = window.requestAnimationFrame(this.render);
+    this.gl.viewport(0, 0, width, height);
+    this.gl.useProgram(this.program);
+    this.gl.uniform2f(this.uniforms.resolution, width, height);
   }
 
-  private drawFrame(advanceMotion: boolean) {
-    if (!this.gl || !this.program || !this.uniforms || document.visibilityState !== "visible") {
+  private scheduleNextDraw(frame: AudioShaderRenderFrame) {
+    if (
+      this.disposed ||
+      this.glContextLost ||
+      document.visibilityState !== "visible" ||
+      this.readReducedMotion() ||
+      !shouldContinueAudioShaderAnimation(frame)
+    ) {
       return;
+    }
+
+    if (this.animationFrameId === null) {
+      this.animationFrameId = window.requestAnimationFrame(this.render);
+    }
+  }
+
+  private drawFrame(advanceMotion: boolean): AudioShaderRenderFrame | null {
+    if (
+      this.disposed ||
+      this.glContextLost ||
+      !this.gl ||
+      !this.program ||
+      !this.uniforms ||
+      document.visibilityState !== "visible"
+    ) {
+      return null;
+    }
+
+    if (typeof this.gl.isContextLost === "function" && this.gl.isContextLost()) {
+      this.handleContextLost(new Event("webglcontextlost"));
+      return null;
     }
 
     const targetFrame = this.readFrame();
@@ -353,7 +472,6 @@ class AudioShaderRenderer {
     const palette = resolveAudioShaderPalette(this.readTheme());
     const phaseSpeed = advanceMotion ? resolveAudioShaderPhaseSpeed(frame) : 0;
 
-    this.resize();
     this.gl.useProgram(this.program);
     if (advanceMotion) {
       this.motionPhase += (resolveAudioShaderPhaseDeltaMs(deltaMs) / 1_000) * phaseSpeed;
@@ -402,6 +520,7 @@ class AudioShaderRenderer {
         });
       }
     }
+    return frame;
   }
 
   private render = () => {
@@ -410,18 +529,17 @@ class AudioShaderRenderer {
       return;
     }
 
-    this.drawFrame(true);
-    this.scheduleNextDraw();
+    const frame = this.drawFrame(true);
+    if (frame) {
+      this.scheduleNextDraw(frame);
+    }
   };
 }
 
-export function AudioShaderBackground({
-  style = "mesh-gradient",
-}: AudioShaderBackgroundProps) {
+export function AudioShaderBackground({ style = "mesh-gradient" }: AudioShaderBackgroundProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<AudioShaderRenderer | null>(null);
-  const snapshot = useAudioVisualizationSnapshot();
-  const snapshotRef = useRef(snapshot);
+  const snapshotRef = useRef(readAudioVisualizationSnapshot());
   const prefersDarkColorScheme = usePrefersDarkColorScheme();
   const { reducedMotion } = useMotionPreference();
   const reducedMotionRef = useRef(reducedMotion);
@@ -430,7 +548,6 @@ export function AudioShaderBackground({
   const styleRef = useRef<AudioShaderStyle>(style);
   const timeOriginRef = useRef(performance.now());
 
-  snapshotRef.current = snapshot;
   themeRef.current = theme;
   styleRef.current = style;
 
@@ -442,6 +559,7 @@ export function AudioShaderBackground({
       return undefined;
     }
 
+    snapshotRef.current = readAudioVisualizationSnapshot();
     const renderer = new AudioShaderRenderer(
       canvas,
       () => {
@@ -460,10 +578,18 @@ export function AudioShaderBackground({
     );
     rendererRef.current = renderer;
 
+    const unsubscribeAudioStore = subscribeAudioVisualizationStore(() => {
+      snapshotRef.current = readAudioVisualizationSnapshot();
+      if (reducedMotionRef.current) {
+        return;
+      }
+      renderer.wake();
+    });
     const handleVisibilityChange = () => renderer.wake();
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
+      unsubscribeAudioStore();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       renderer.destroy();
       if (rendererRef.current === renderer) {
@@ -480,13 +606,6 @@ export function AudioShaderBackground({
   useEffect(() => {
     rendererRef.current?.renderStaticFrame();
   }, [theme]);
-
-  useEffect(() => {
-    if (reducedMotion) {
-      return;
-    }
-    rendererRef.current?.wake();
-  }, [reducedMotion, snapshot.frame?.received_at_ms, snapshot.frame?.instant_energy]);
 
   return (
     <div

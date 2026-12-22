@@ -11,6 +11,7 @@ import {
   audioShaderStyles,
   AUDIO_SHADER_MAX_PHASE_SPEED,
   AUDIO_SHADER_PLAYING_PHASE_SPEED,
+  AUDIO_SHADER_SETTLE_EPSILON,
   type AudioShaderRenderFrame,
   resolveAudioShaderDevicePixelRatio,
   resolveAudioShaderPalette,
@@ -18,6 +19,7 @@ import {
   resolveAudioShaderPhaseSpeed,
   resolveAudioShaderRenderFrame,
   resolveSmoothedAudioShaderRenderFrame,
+  shouldContinueAudioShaderAnimation,
 } from "./AudioShaderBackground.model";
 import { normalizeAudioVisualizationFrame } from "@/src/flow/audioVisualization/model";
 
@@ -112,7 +114,10 @@ describe("AudioShaderBackground model", () => {
       ),
       AUDIO_SHADER_IDLE_PHASE_SPEED,
     );
-    assert.equal(resolveAudioShaderPhaseSpeed(createRenderFrame()), AUDIO_SHADER_PLAYING_PHASE_SPEED);
+    assert.equal(
+      resolveAudioShaderPhaseSpeed(createRenderFrame()),
+      AUDIO_SHADER_PLAYING_PHASE_SPEED,
+    );
     assert.equal(
       resolveAudioShaderPhaseSpeed(
         createRenderFrame({
@@ -132,12 +137,12 @@ describe("AudioShaderBackground model", () => {
       AUDIO_SHADER_IDLE_PHASE_SPEED,
     );
     const fastest = resolveAudioShaderPhaseSpeed(
-        createRenderFrame({
-          densityPulse: 8,
-          flowGesture: 8,
-          speedPulse: 8,
-          travelGesture: 8,
-        }),
+      createRenderFrame({
+        densityPulse: 8,
+        flowGesture: 8,
+        speedPulse: 8,
+        travelGesture: 8,
+      }),
     );
     assert.equal(fastest <= AUDIO_SHADER_MAX_PHASE_SPEED, true);
     assert.equal(fastest > 2.5, true);
@@ -547,7 +552,10 @@ describe("AudioShaderBackground model", () => {
     assert.equal(firstReactive.densityPulse > 0.1, true);
     assert.equal(firstReactive.travelGesture > 0.15, true);
     assert.equal(firstReactive.accentGesture > 0.1, true);
-    assert.equal(resolveAudioShaderPhaseSpeed(firstReactive) > AUDIO_SHADER_PLAYING_PHASE_SPEED, true);
+    assert.equal(
+      resolveAudioShaderPhaseSpeed(firstReactive) > AUDIO_SHADER_PLAYING_PHASE_SPEED,
+      true,
+    );
   });
 
   test("does not map falling waveform movement into a reverse gesture", () => {
@@ -679,5 +687,49 @@ describe("AudioShaderBackground model", () => {
     assert.equal(loudLift.accentGesture <= quietLift.accentGesture, true);
     assert.equal(loudLift.focusGesture <= quietLift.focusGesture, true);
     assert.equal(loudLift.flowGesture <= quietLift.flowGesture, true);
+  });
+
+  test("stops shader animation only when reactive audio is inactive and all gestures settle within epsilon", () => {
+    assert.equal(
+      shouldContinueAudioShaderAnimation(
+        createRenderFrame({
+          reactiveAudioActive: false,
+        }),
+      ),
+      false,
+    );
+    assert.equal(
+      shouldContinueAudioShaderAnimation(
+        createRenderFrame({
+          reactiveAudioActive: true,
+        }),
+      ),
+      true,
+    );
+    assert.equal(
+      shouldContinueAudioShaderAnimation(
+        createRenderFrame({
+          reactiveAudioActive: false,
+          speedPulse: AUDIO_SHADER_SETTLE_EPSILON + 0.0005,
+        }),
+      ),
+      true,
+    );
+    assert.equal(
+      shouldContinueAudioShaderAnimation(
+        createRenderFrame({
+          accentGesture: AUDIO_SHADER_SETTLE_EPSILON,
+          bendGesture: AUDIO_SHADER_SETTLE_EPSILON,
+          densityPulse: AUDIO_SHADER_SETTLE_EPSILON,
+          flowGesture: AUDIO_SHADER_SETTLE_EPSILON,
+          focusGesture: AUDIO_SHADER_SETTLE_EPSILON,
+          reactiveAudioActive: false,
+          sizePulse: AUDIO_SHADER_SETTLE_EPSILON,
+          speedPulse: AUDIO_SHADER_SETTLE_EPSILON,
+          travelGesture: AUDIO_SHADER_SETTLE_EPSILON,
+        }),
+      ),
+      false,
+    );
   });
 });
