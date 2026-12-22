@@ -1,7 +1,19 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { areSpectrumPlaybackSnapshotsEqual } from "./SpectrumPlaybackAction";
+import type { PlaybackStatusPayload } from "@/src/cmd";
+import {
+  areSpectrumPlaybackSnapshotsEqual,
+  SPECTRUM_PLAYBACK_STATUS_POLL_MS,
+} from "./SpectrumPlaybackAction";
 import { resolveMusicSpectrumTitleTextClassName } from "./MusicSpectrumEditor";
+import {
+  createSpectrumPlaybackStatusPoller,
+  fanOutSpectrumPlaybackStatusToControls,
+  shouldContinueSpectrumPlaybackStatusPolling,
+  syncSpectrumPlaybackControlWithStatus,
+  type SpectrumPlaybackSessionStatus,
+  type SpectrumPlaybackStatusPollerTimer,
+} from "./SpectrumPlaybackSession";
 import {
   areSpectrumPlaybackActionSnapshotsEqual,
   findSpectrumMusicDraftById,
@@ -918,5 +930,424 @@ describe("SpectrumPage", () => {
     assert.equal(areSpectrumPlaybackActionSnapshotsEqual(first, later), true);
     assert.equal(areSpectrumPlaybackActionSnapshotsEqual(first, paused), false);
     assert.equal(areSpectrumPlaybackActionSnapshotsEqual(first, otherTrack), false);
+  });
+});
+
+function createPlaybackStatus(
+  overrides: Partial<PlaybackStatusPayload> = {},
+): PlaybackStatusPayload {
+  return {
+    duration_ms: 120_000,
+    music_url: "https://example.com/quiet-morning#a",
+    path: "C:/Music/quiet-morning.m4a",
+    paused: false,
+    playback_end_ms: 120_000,
+    playback_start_ms: 0,
+    playing: true,
+    playlist_name: "Focus Session",
+    position_ms: 5_000,
+    track_end_ms: 120_000,
+    track_start_ms: 0,
+    ...overrides,
+  };
+}
+
+function createFakeTimer() {
+  let nowMs = 0;
+  let nextId = 1;
+  const scheduled = new Map<number, { callback: () => void; runAtMs: number }>();
+
+  const timer: SpectrumPlaybackStatusPollerTimer<number> = {
+    clearTimeout(id) {
+      scheduled.delete(id);
+    },
+    setTimeout(callback, delayMs) {
+      const id = nextId++;
+      scheduled.set(id, {
+        callback,
+        runAtMs: nowMs + delayMs,
+      });
+      return id;
+    },
+  };
+
+  async function flushMicrotasks() {
+    for (let index = 0; index < 8; index += 1) {
+      await Promise.resolve();
+    }
+  }
+
+  async function advanceBy(deltaMs: number) {
+    const targetMs = nowMs + deltaMs;
+
+    while (true) {
+      let nextEntry: { callback: () => void; id: number; runAtMs: number } | null = null;
+      for (const [id, entry] of scheduled.entries()) {
+        if (
+          entry.runAtMs <= targetMs &&
+          (nextEntry === null || entry.runAtMs < nextEntry.runAtMs)
+        ) {
+          nextEntry = { ...entry, id };
+        }
+      }
+
+      if (nextEntry === null) {
+        nowMs = targetMs;
+        await flushMicrotasks();
+        return;
+      }
+
+      nowMs = nextEntry.runAtMs;
+      scheduled.delete(nextEntry.id);
+      nextEntry.callback();
+      await flushMicrotasks();
+    }
+  }
+
+  return {
+    advanceBy,
+    flushMicrotasks,
+    get pendingCount() {
+      return scheduled.size;
+    },
+    timer,
+  };
+}
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+
+  return { promise, reject, resolve };
+}
+
+describe("SpectrumPage playback status polling", () => {
+  test("gates polling continuation on visibility and active playback state", () => {
+    assert.equal(
+      shouldContinueSpectrumPlaybackStatusPolling({
+        documentHidden: false,
+        status: createPlaybackStatus({ paused: false, playing: true }),
+      }),
+      true,
+    );
+    assert.equal(
+      shouldContinueSpectrumPlaybackStatusPolling({
+        documentHidden: true,
+        status: createPlaybackStatus({ paused: false, playing: true }),
+      }),
+      false,
+    );
+    assert.equal(
+      shouldContinueSpectrumPlaybackStatusPolling({
+        documentHidden: false,
+        status: createPlaybackStatus({ paused: true, playing: true }),
+      }),
+      false,
+    );
+    assert.equal(
+      shouldContinueSpectrumPlaybackStatusPolling({
+        documentHidden: false,
+        status: createPlaybackStatus({ paused: false, playing: false }),
+      }),
+      false,
+    );
+    assert.equal(
+      shouldContinueSpectrumPlaybackStatusPolling({
+        documentHidden: false,
+        status: null,
+      }),
+      false,
+    );
+  });
+
+  test("fans out polled status to the matching TrackSpectrum control and clears stale rows", () => {
+    const identityA = projectSpectrumPlaybackIdentity({
+      endMs: 120_000,
+      filePath: "C:/Music/quiet-morning.m4a",
+      playlistName: "Focus Session",
+      startMs: 0,
+      url: "https://example.com/quiet-morning#a",
+    });
+    const identityB = projectSpectrumPlaybackIdentity({
+      endMs: 240_000,
+      filePath: "C:/Music/quiet-morning.m4a",
+      playlistName: "Focus Session",
+      startMs: 120_000,
+      url: "https://example.com/quiet-morning#b",
+    });
+    assert.ok(identityA);
+    assert.ok(identityB);
+
+    const receivedA: SpectrumPlaybackSessionStatus[] = [];
+    const receivedB: SpectrumPlaybackSessionStatus[] = [];
+    const controls = new Map([
+      [
+        identityA.key,
+        {
+          commitPlaybackStatus: (status: SpectrumPlaybackSessionStatus) => {
+            receivedA.push(status);
+          },
+        },
+      ],
+      [
+        identityB.key,
+        {
+          commitPlaybackStatus: (status: SpectrumPlaybackSessionStatus) => {
+            receivedB.push(status);
+          },
+        },
+      ],
+    ]);
+
+    const statusB = createPlaybackStatus({
+      music_url: "https://example.com/quiet-morning#b",
+      playback_end_ms: 240_000,
+      playback_start_ms: 120_000,
+      position_ms: 12_000,
+      track_end_ms: 240_000,
+      track_start_ms: 120_000,
+    });
+
+    fanOutSpectrumPlaybackStatusToControls({
+      controls,
+      status: statusB,
+    });
+
+    assert.deepEqual(receivedA, [null]);
+    assert.deepEqual(receivedB, [statusB]);
+
+    const lateControlReceived: SpectrumPlaybackSessionStatus[] = [];
+    syncSpectrumPlaybackControlWithStatus({
+      control: {
+        commitPlaybackStatus: (status) => {
+          lateControlReceived.push(status);
+        },
+      },
+      identityKey: identityB.key,
+      status: statusB,
+    });
+    assert.deepEqual(lateControlReceived, [statusB]);
+  });
+
+  test("deduplicates in-flight reads and serializes slow IPC responses", async () => {
+    const fakeTimer = createFakeTimer();
+    const pendingReads: ReturnType<typeof createDeferred<SpectrumPlaybackSessionStatus>>[] = [];
+    const committed: SpectrumPlaybackSessionStatus[] = [];
+
+    const poller = createSpectrumPlaybackStatusPoller({
+      onStatus: (status) => committed.push(status),
+      pollIntervalMs: SPECTRUM_PLAYBACK_STATUS_POLL_MS,
+      readStatus: () => {
+        const deferred = createDeferred<SpectrumPlaybackSessionStatus>();
+        pendingReads.push(deferred);
+        return deferred.promise;
+      },
+      timer: fakeTimer.timer,
+    });
+
+    const first = poller.refresh();
+    const duplicate = poller.refresh();
+    poller.handleWindowFocus();
+
+    assert.equal(pendingReads.length, 1);
+    assert.equal(fakeTimer.pendingCount, 0);
+
+    // Even if 1000ms elapse while the IPC call is still in flight, no overlapping call starts.
+    await fakeTimer.advanceBy(1_000);
+    assert.equal(pendingReads.length, 1);
+
+    const status = createPlaybackStatus({ position_ms: 1_500 });
+    pendingReads[0]?.resolve(status);
+    await Promise.all([first, duplicate]);
+
+    assert.deepEqual(committed, [status]);
+    assert.equal(fakeTimer.pendingCount, 1);
+
+    // Next tick fires only 250ms after the previous read completed.
+    await fakeTimer.advanceBy(249);
+    assert.equal(pendingReads.length, 1);
+    await fakeTimer.advanceBy(1);
+    assert.equal(pendingReads.length, 2);
+
+    poller.dispose();
+    pendingReads[1]?.resolve(createPlaybackStatus({ position_ms: 2_000 }));
+    await fakeTimer.flushMicrotasks();
+    assert.equal(committed.length, 1);
+  });
+
+  test("pauses when idle or hidden and resumes on play, seek, visibility restore, and focus", async () => {
+    const fakeTimer = createFakeTimer();
+    let hidden = false;
+    let currentStatus: SpectrumPlaybackSessionStatus = createPlaybackStatus({
+      paused: true,
+      playing: true,
+    });
+    let readCount = 0;
+    const committed: SpectrumPlaybackSessionStatus[] = [];
+
+    const poller = createSpectrumPlaybackStatusPoller({
+      isDocumentHidden: () => hidden,
+      onStatus: (status) => committed.push(status),
+      pollIntervalMs: SPECTRUM_PLAYBACK_STATUS_POLL_MS,
+      readStatus: async () => {
+        readCount += 1;
+        return currentStatus;
+      },
+      timer: fakeTimer.timer,
+    });
+
+    // Initial refresh returns paused -> no further polling while idle.
+    await poller.refresh();
+    assert.equal(readCount, 1);
+    assert.equal(fakeTimer.pendingCount, 0);
+    await fakeTimer.advanceBy(10_000);
+    assert.equal(readCount, 1);
+
+    // Play action syncs active status -> resumes polling.
+    const activeStatus = createPlaybackStatus({ paused: false, playing: true, position_ms: 2_000 });
+    currentStatus = activeStatus;
+    poller.syncStatus(activeStatus);
+    assert.equal(fakeTimer.pendingCount, 1);
+    await fakeTimer.advanceBy(SPECTRUM_PLAYBACK_STATUS_POLL_MS);
+    assert.equal(readCount, 2);
+
+    // Document hides -> polling pauses immediately and makes 0 calls while hidden.
+    hidden = true;
+    poller.handleVisibilityChange();
+    assert.equal(fakeTimer.pendingCount, 0);
+    await fakeTimer.advanceBy(10_000);
+    assert.equal(readCount, 2);
+
+    // Document becomes visible -> triggers one immediate refresh and resumes polling.
+    hidden = false;
+    poller.handleVisibilityChange();
+    await fakeTimer.flushMicrotasks();
+    assert.equal(readCount, 3);
+    assert.equal(fakeTimer.pendingCount, 1);
+
+    // Seek leaves playback paused -> stops polling.
+    const pausedAfterSeek = createPlaybackStatus({
+      paused: true,
+      playing: true,
+      position_ms: 8_000,
+    });
+    currentStatus = pausedAfterSeek;
+    poller.syncStatus(pausedAfterSeek);
+    assert.equal(fakeTimer.pendingCount, 0);
+    await fakeTimer.advanceBy(2_000);
+    assert.equal(readCount, 3);
+
+    // Seek leaves playback active -> resumes polling.
+    const activeAfterSeek = createPlaybackStatus({
+      paused: false,
+      playing: true,
+      position_ms: 9_000,
+    });
+    currentStatus = activeAfterSeek;
+    poller.syncStatus(activeAfterSeek);
+    assert.equal(fakeTimer.pendingCount, 1);
+    await fakeTimer.advanceBy(SPECTRUM_PLAYBACK_STATUS_POLL_MS);
+    assert.equal(readCount, 4);
+
+    // Pause, then window regains focus -> triggers one immediate refresh to resync external changes.
+    currentStatus = createPlaybackStatus({ paused: true, playing: true });
+    poller.syncStatus(currentStatus);
+    assert.equal(fakeTimer.pendingCount, 0);
+    currentStatus = createPlaybackStatus({ paused: false, playing: true, position_ms: 11_000 });
+    poller.handleWindowFocus();
+    await fakeTimer.flushMicrotasks();
+    assert.equal(readCount, 5);
+    assert.equal(committed.at(-1)?.position_ms, 11_000);
+    assert.equal(fakeTimer.pendingCount, 1);
+
+    poller.dispose();
+  });
+
+  test("discards stale in-flight status if an external action commits newer status first", async () => {
+    const fakeTimer = createFakeTimer();
+    const deferred = createDeferred<SpectrumPlaybackSessionStatus>();
+    const committed: SpectrumPlaybackSessionStatus[] = [];
+
+    const poller = createSpectrumPlaybackStatusPoller({
+      onStatus: (status) => committed.push(status),
+      pollIntervalMs: SPECTRUM_PLAYBACK_STATUS_POLL_MS,
+      readStatus: () => deferred.promise,
+      timer: fakeTimer.timer,
+    });
+
+    const refreshPromise = poller.refresh();
+    // User starts playback while initial readStatus is still in flight.
+    poller.syncStatus(createPlaybackStatus({ paused: false, playing: true, position_ms: 500 }));
+    // Stale readStatus resolves with paused status.
+    deferred.resolve(createPlaybackStatus({ paused: true, playing: false, position_ms: 0 }));
+    await refreshPromise;
+
+    // Stale status was discarded and polling remains scheduled for the active play status.
+    assert.equal(committed.length, 0);
+    assert.equal(fakeTimer.pendingCount, 1);
+
+    poller.dispose();
+  });
+
+  test("caps active 10s polling at <= 40 IPC calls and drops idle/hidden 10s polling to 0", async () => {
+    const activeTimer = createFakeTimer();
+    let activeCalls = 0;
+    const activeStatus = createPlaybackStatus({ paused: false, playing: true });
+
+    const activePoller = createSpectrumPlaybackStatusPoller({
+      onStatus: () => undefined,
+      pollIntervalMs: SPECTRUM_PLAYBACK_STATUS_POLL_MS,
+      readStatus: async () => {
+        activeCalls += 1;
+        return activeStatus;
+      },
+      timer: activeTimer.timer,
+    });
+
+    // Seed active playback state and measure a 10-second active playback window.
+    activePoller.syncStatus(activeStatus);
+    await activeTimer.advanceBy(10_000);
+    assert.equal(activeCalls, 40);
+    assert.ok(activeCalls <= 40);
+    activePoller.dispose();
+
+    // Measure a 10-second paused window.
+    const pausedTimer = createFakeTimer();
+    let pausedCalls = 0;
+    const pausedPoller = createSpectrumPlaybackStatusPoller({
+      onStatus: () => undefined,
+      pollIntervalMs: SPECTRUM_PLAYBACK_STATUS_POLL_MS,
+      readStatus: async () => {
+        pausedCalls += 1;
+        return createPlaybackStatus({ paused: true, playing: true });
+      },
+      timer: pausedTimer.timer,
+    });
+    pausedPoller.syncStatus(createPlaybackStatus({ paused: true, playing: true }));
+    await pausedTimer.advanceBy(10_000);
+    assert.equal(pausedCalls, 0);
+    pausedPoller.dispose();
+
+    // Measure a 10-second hidden window during active playback.
+    const hiddenTimer = createFakeTimer();
+    let hiddenCalls = 0;
+    const hiddenPoller = createSpectrumPlaybackStatusPoller({
+      isDocumentHidden: () => true,
+      onStatus: () => undefined,
+      pollIntervalMs: SPECTRUM_PLAYBACK_STATUS_POLL_MS,
+      readStatus: async () => {
+        hiddenCalls += 1;
+        return activeStatus;
+      },
+      timer: hiddenTimer.timer,
+    });
+    hiddenPoller.syncStatus(activeStatus);
+    await hiddenTimer.advanceBy(10_000);
+    assert.equal(hiddenCalls, 0);
+    hiddenPoller.dispose();
   });
 });
