@@ -26,9 +26,9 @@ use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Weak};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Weak};
 use surrealdb::Surreal;
 use surrealdb::engine::local::Db;
 use surrealdb::types::{RecordId, Table};
@@ -40,6 +40,30 @@ tokio::task_local! {
 
 static COLLECTION_WRITE_COMPOSITION_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+#[cfg(test)]
+static REPO_DB_OP_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_repo_db_op_count() {
+    REPO_DB_OP_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn repo_db_op_count() -> usize {
+    REPO_DB_OP_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn stored_exclude_owner_availability_table_name() -> &'static str {
+    StoredExcludeOwnerAvailability::table_name()
+}
+
+#[inline]
+fn note_repo_db_op() {
+    #[cfg(test)]
+    REPO_DB_OP_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
 
 static BOOTSTRAPPED_COLLECTION_GRAPH_DB: LazyLock<tokio::sync::Mutex<Option<Weak<Surreal<Db>>>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(None));
@@ -109,26 +133,6 @@ const PLAYLIST_PLAYBACK_RANDOM_WINDOW_OWNER_ATTEMPT_LIMIT: usize = 96;
 const PLAYLIST_PLAYBACK_RANDOM_MIN_TRACK_PROBE_LIMIT: usize = 8;
 const PLAYLIST_PLAYBACK_RANDOM_MAX_TRACK_PROBE_LIMIT: usize = 128;
 pub const BUILTIN_LIKES_PLAYLIST_NAME: &str = "__slisic_builtin_likes__";
-
-#[cfg(test)]
-static PLAYBACK_LOADER_QUERY_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
-pub(crate) fn reset_playback_loader_query_count() {
-    PLAYBACK_LOADER_QUERY_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
-}
-
-#[cfg(test)]
-pub(crate) fn playback_loader_query_count() -> usize {
-    PLAYBACK_LOADER_QUERY_COUNT.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-#[inline]
-fn record_playback_loader_query() {
-    #[cfg(test)]
-    PLAYBACK_LOADER_QUERY_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-}
 
 #[derive(Debug, Clone)]
 struct CollectionWriteOwnerScope {
@@ -2542,9 +2546,13 @@ pub async fn upsert_collection(collection: &Collection) -> Result<Collection> {
     let next_music_ids = load_collection_music_ids(&record).await?;
     let next_group_ids = load_group_ids_for_music_records(&next_music_ids).await?;
     delete_orphaned_music_records(previous_music_ids, &next_music_ids).await?;
-    refresh_exclude_availability_for_collection_record(&record).await?;
-    refresh_exclude_availability_for_owner_records(&[], &previous_group_ids).await?;
-    refresh_exclude_availability_for_owner_records(&[], &next_group_ids).await?;
+    let affected_group_ids =
+        unique_record_ids(previous_group_ids.iter().chain(next_group_ids.iter()));
+    refresh_exclude_availability_for_owner_records(
+        std::slice::from_ref(&record),
+        &affected_group_ids,
+    )
+    .await?;
     delete_exclude_availability_for_missing_group_urls(previous_group_urls).await?;
     Ok(saved)
 }
@@ -2583,19 +2591,48 @@ fn bind_collection_groups(collection: &Collection) -> Collection {
 
 async fn inherit_canonical_music_evidence(collection: &Collection) -> Result<Collection> {
     let mut collection = collection.clone();
+    let unliked_canonical_ids = unique_strings(
+        collection
+            .musics
+            .iter()
+            .filter(|music| !music.liked)
+            .map(|music| music.canonical_music_id.as_str()),
+    );
+    let missing_loudness_canonical_ids = unique_strings(
+        collection
+            .musics
+            .iter()
+            .filter(|music| music.loudness_profile.is_none())
+            .map(|music| music.canonical_music_id.as_str()),
+    );
+
+    let liked_canonical_ids = load_liked_canonical_music_ids(&unliked_canonical_ids).await?;
+    let loudness_profiles =
+        load_loudness_profile_evidence_by_canonical_ids(&missing_loudness_canonical_ids).await?;
+
     for music in &mut collection.musics {
-        if !music.liked && canonical_music_id_has_liked_record(&music.canonical_music_id).await? {
+        if !music.liked && liked_canonical_ids.contains(&music.canonical_music_id) {
             music.liked = true;
         }
         if music.loudness_profile.is_none()
-            && let Some(profile) =
-                canonical_music_id_loudness_profile_evidence(&music.canonical_music_id).await?
+            && let Some(profile) = loudness_profiles.get(&music.canonical_music_id)
         {
-            music.loudness_profile = Some(profile);
+            music.loudness_profile = Some(profile.clone());
         }
     }
 
     Ok(collection)
+}
+
+fn unique_strings<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for value in values {
+        if seen.insert(value) {
+            unique.push(value.to_string());
+        }
+    }
+    unique
 }
 
 fn assign_collection_music_occurrence_ids(collection: &Collection) -> Collection {
@@ -2616,50 +2653,87 @@ fn with_music_occurrence_id(mut music: Music) -> Music {
     music
 }
 
-async fn canonical_music_id_has_liked_record(canonical_music_id: &str) -> Result<bool> {
+async fn load_liked_canonical_music_ids(canonical_music_ids: &[String]) -> Result<HashSet<String>> {
+    if canonical_music_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    note_repo_db_op();
     let db = get_db()?;
     let mut result = match db
         .query(
-            "RETURN count((SELECT VALUE id FROM $table
-             WHERE canonical_music_id = $canonical_music_id AND liked = true LIMIT 1));",
+            "SELECT VALUE canonical_music_id FROM $table
+             WHERE canonical_music_id IN $canonical_music_ids AND liked = true;",
         )
         .bind(("table", Table::from(Music::table_name())))
-        .bind(("canonical_music_id", canonical_music_id.to_string()))
+        .bind(("canonical_music_ids", canonical_music_ids.to_vec()))
         .await
     {
         Ok(result) => match result.check() {
             Ok(result) => result,
             Err(error) => match DBError::from(error) {
-                DBError::MissingTable(_) => return Ok(false),
+                DBError::MissingTable(_) => return Ok(HashSet::new()),
                 other => return Err(other.into()),
             },
         },
         Err(error) => match classify_db_error(&error.into()) {
-            DBError::MissingTable(_) => return Ok(false),
+            DBError::MissingTable(_) => return Ok(HashSet::new()),
             other => return Err(other.into()),
         },
     };
 
-    let count: Option<i64> = result.take(0)?;
-    Ok(count.unwrap_or(0) > 0)
+    let liked_ids: Vec<String> = result.take(0)?;
+    Ok(liked_ids.into_iter().collect())
+}
+
+async fn load_loudness_profile_evidence_by_canonical_ids(
+    canonical_music_ids: &[String],
+) -> Result<HashMap<String, LoudnessProfile>> {
+    if canonical_music_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    note_repo_db_op();
+    let db = get_db()?;
+    let mut result = match db
+        .query(
+            "SELECT canonical_music_id, loudness_profile FROM $table
+             WHERE canonical_music_id IN $canonical_music_ids AND loudness_profile IS NOT NONE;",
+        )
+        .bind(("table", Table::from(Music::table_name())))
+        .bind(("canonical_music_ids", canonical_music_ids.to_vec()))
+        .await
+    {
+        Ok(result) => match result.check() {
+            Ok(result) => result,
+            Err(error) => match DBError::from(error) {
+                DBError::MissingTable(_) => return Ok(HashMap::new()),
+                other => return Err(other.into()),
+            },
+        },
+        Err(error) => match classify_db_error(&error.into()) {
+            DBError::MissingTable(_) => return Ok(HashMap::new()),
+            other => return Err(other.into()),
+        },
+    };
+
+    let rows: Vec<CanonicalLoudnessProfileRow> = result.take(0)?;
+    let mut profiles = HashMap::new();
+    for row in rows {
+        if let Some(profile) = row.loudness_profile
+            && profile.is_valid()
+        {
+            profiles.entry(row.canonical_music_id).or_insert(profile);
+        }
+    }
+
+    Ok(profiles)
 }
 
 async fn canonical_music_id_loudness_profile_evidence(
     canonical_music_id: &str,
 ) -> Result<Option<LoudnessProfile>> {
-    let records = find_music_record_ids_by_canonical_id(canonical_music_id).await?;
-    for record in records {
-        let Some(music) = load_loudness_evidence_music_row(&record).await? else {
-            continue;
-        };
-        if let Some(profile) = music.loudness_profile
-            && profile.is_valid()
-        {
-            return Ok(Some(profile));
-        }
-    }
-
-    Ok(None)
+    let mut profiles =
+        load_loudness_profile_evidence_by_canonical_ids(&[canonical_music_id.to_string()]).await?;
+    Ok(profiles.remove(canonical_music_id))
 }
 
 /// Collection persistence owns its graph schema so callers never need to
@@ -2678,6 +2752,7 @@ async fn ensure_collection_graph_schema() -> Result<()> {
         return Ok(());
     }
 
+    note_repo_db_op();
     db.query(format!(
         "DEFINE TABLE IF NOT EXISTS {} SCHEMALESS;",
         Music::table_name()
@@ -2686,10 +2761,13 @@ async fn ensure_collection_graph_schema() -> Result<()> {
     .check()?;
     record_test_schema_ddl_query();
 
+    note_repo_db_op();
     db.query("DEFINE TABLE IF NOT EXISTS includes TYPE RELATION SCHEMALESS;")
         .await?
         .check()?;
     record_test_schema_ddl_query();
+
+    note_repo_db_op();
     db.query("DEFINE TABLE IF NOT EXISTS include TYPE RELATION SCHEMALESS;")
         .await?
         .check()?;
@@ -2910,6 +2988,7 @@ async fn update_playlist_extra_record_ids(record: &RecordId, extra: &[RecordId])
 }
 
 async fn load_group_shell_row(record: &RecordId) -> Result<Option<GroupShellRow>> {
+    note_repo_db_op();
     let db = get_db()?;
     let mut result = match db
         .query("SELECT id, name, url, folder FROM ONLY $record;")
@@ -2937,6 +3016,7 @@ async fn load_group_shell_rows(records: Vec<RecordId>) -> Result<Vec<GroupShellR
     if records.is_empty() {
         return Ok(vec![]);
     }
+    note_repo_db_op();
     let db = get_db()?;
     let mut result = match db
         .query("SELECT id, name, url, folder FROM $table WHERE id IN $records;")
@@ -2984,7 +3064,7 @@ async fn load_group_parent_collection_record_rows(
 }
 
 async fn load_collection_shell_row(record: &RecordId) -> Result<Option<CollectionShellRow>> {
-    record_playback_loader_query();
+    note_repo_db_op();
     let db = get_db()?;
     let mut result = match db
         .query("SELECT id, name, url, folder, last_updated, enable_updates FROM ONLY $record;")
@@ -3147,7 +3227,9 @@ async fn append_group_playback_track_sources(
                 .map(|row| row.canonical_music_id.clone())
                 .collect::<Vec<_>>();
             let (source_collections, excluded_canonical_music_ids) = tokio::try_join!(
-                load_music_source_collections_for_playback(rows.iter().map(|row| &row.music_record)),
+                load_music_source_collections_for_playback(
+                    rows.iter().map(|row| &row.music_record)
+                ),
                 load_excluded_canonical_music_ids(&canonical_music_ids),
             )?;
             for row in rows {
@@ -3400,7 +3482,7 @@ async fn load_music_groups_with_parents_for_playback<'a>(
         return Ok(HashMap::new());
     }
 
-    record_playback_loader_query();
+    note_repo_db_op();
     let rows = match PlaylistMusicGroupView::query(PlaylistMusicGroupViewParams {
         music_records: records,
     })
@@ -3417,7 +3499,7 @@ async fn load_music_groups_with_parents_for_playback<'a>(
     }
 
     let group_records = unique_record_ids(rows.iter().map(|row| &row.group_record));
-    record_playback_loader_query();
+    note_repo_db_op();
     let parent_rows =
         match PlaylistGroupParentCollectionView::query(PlaylistGroupParentCollectionViewParams {
             group_records,
@@ -3490,7 +3572,7 @@ async fn load_excluded_canonical_music_ids(
         return Ok(HashSet::new());
     }
 
-    record_playback_loader_query();
+    note_repo_db_op();
     let db = get_db()?;
     let mut result = match db
         .query("SELECT VALUE id FROM $table WHERE id IN $records;")
@@ -3671,7 +3753,7 @@ async fn load_relation_playable_track_rows(
         return Ok(vec![]);
     }
 
-    record_playback_loader_query();
+    note_repo_db_op();
     match PlaylistRelationPlayableTrackView::query(PlaylistRelationPlayableTrackViewParams {
         relation,
         owner_records,
@@ -3699,7 +3781,7 @@ async fn load_random_relation_playable_track_rows(
         return Ok(vec![]);
     }
 
-    record_playback_loader_query();
+    note_repo_db_op();
     match RandomPlaylistRelationPlayableTrackView::query(
         RandomPlaylistRelationPlayableTrackViewParams {
             relation,
@@ -3726,7 +3808,7 @@ async fn load_record_playable_track_rows(
         return Ok(vec![]);
     }
 
-    record_playback_loader_query();
+    note_repo_db_op();
     match PlaylistRecordPlayableTrackView::query(PlaylistRecordPlayableTrackViewParams {
         music_records,
         liked_only,
@@ -3749,7 +3831,7 @@ async fn load_music_source_collections_for_playback<'a>(
         return Ok(HashMap::new());
     }
 
-    record_playback_loader_query();
+    note_repo_db_op();
     let rows =
         match PlaylistMusicSourceCollectionView::query(PlaylistMusicSourceCollectionViewParams {
             music_records: records,
@@ -3918,20 +4000,37 @@ async fn load_music_group_ids(record: &RecordId) -> Result<Vec<RecordId>> {
     load_relation_in_ids("grouped", record, Group::table_name()).await
 }
 
-async fn is_music_record_excluded_for_playback(record: &RecordId, out_table: &str) -> Result<bool> {
-    if out_table != Music::table_name() {
-        return Ok(false);
+async fn load_existing_exclude_record_ids(records: Vec<RecordId>) -> Result<HashSet<RecordId>> {
+    if records.is_empty() {
+        return Ok(HashSet::new());
     }
-
-    let Some(identity) = load_music_playback_identity(record).await? else {
-        return Ok(false);
+    note_repo_db_op();
+    let db = get_db()?;
+    let mut result = match db
+        .query("SELECT VALUE id FROM $table WHERE id IN $records;")
+        .bind(("table", Table::from(StoredExclude::table_name())))
+        .bind(("records", records))
+        .await
+    {
+        Ok(result) => match result.check() {
+            Ok(result) => result,
+            Err(error) => match DBError::from(error) {
+                DBError::MissingTable(_) => return Ok(HashSet::new()),
+                other => return Err(other.into()),
+            },
+        },
+        Err(error) => match classify_db_error(&error.into()) {
+            DBError::MissingTable(_) => return Ok(HashSet::new()),
+            other => return Err(other.into()),
+        },
     };
 
-    is_music_canonical_id_excluded(&identity.canonical_music_id).await
+    let ids: Vec<RecordId> = result.take(0)?;
+    Ok(ids.into_iter().collect())
 }
 
 async fn is_music_canonical_id_excluded(canonical_music_id: &str) -> Result<bool> {
-    record_playback_loader_query();
+    note_repo_db_op();
     let record = RecordId::new(
         StoredExclude::table_name(),
         exclude_canonical_record_id(canonical_music_id).to_string(),
@@ -3951,6 +4050,7 @@ async fn load_relation_in_ids(
     record: &RecordId,
     in_table: &str,
 ) -> Result<Vec<RecordId>> {
+    note_repo_db_op();
     let db = get_db()?;
     let mut result = match db
         .query("SELECT VALUE in FROM $rel WHERE out = $record AND record::tb(in) = $in_table;")
@@ -3975,11 +4075,47 @@ async fn load_relation_in_ids(
     Ok(result.take(0)?)
 }
 
+async fn load_relation_in_ids_for_records(
+    relation: &str,
+    records: &[RecordId],
+    in_table: &str,
+) -> Result<Vec<RecordId>> {
+    let records = unique_record_ids(records.iter());
+    if records.is_empty() {
+        return Ok(vec![]);
+    }
+    note_repo_db_op();
+    let db = get_db()?;
+    let mut result = match db
+        .query("SELECT VALUE in FROM $rel WHERE out IN $records AND record::tb(in) = $in_table;")
+        .bind(("rel", Table::from(relation)))
+        .bind(("records", records))
+        .bind(("in_table", in_table.to_string()))
+        .await
+    {
+        Ok(result) => match result.check() {
+            Ok(result) => result,
+            Err(error) => match DBError::from(error) {
+                DBError::MissingTable(_) => return Ok(vec![]),
+                other => return Err(other.into()),
+            },
+        },
+        Err(error) => match classify_db_error(&error.into()) {
+            DBError::MissingTable(_) => return Ok(vec![]),
+            other => return Err(other.into()),
+        },
+    };
+
+    let ids: Vec<RecordId> = result.take(0)?;
+    Ok(unique_record_ids(ids.iter()))
+}
+
 async fn load_all_relation_owner_edges(
     relation: &str,
     in_table: &str,
     out_table: &str,
 ) -> Result<Vec<RelationOwnerEdgeRow>> {
+    note_repo_db_op();
     let db = get_db()?;
     let mut result = match db
         .query(
@@ -4155,6 +4291,7 @@ async fn find_music_record_ids_by_url_and_start(url: &str, start_ms: u32) -> Res
 }
 
 async fn find_music_record_ids_by_canonical_id(canonical_music_id: &str) -> Result<Vec<RecordId>> {
+    note_repo_db_op();
     let db = get_db()?;
     let mut result = match db
         .query(
@@ -4184,6 +4321,7 @@ async fn find_music_record_ids_by_canonical_id(canonical_music_id: &str) -> Resu
 async fn load_loudness_evidence_music_row(
     record: &RecordId,
 ) -> Result<Option<LoudnessEvidenceMusicRow>> {
+    note_repo_db_op();
     let db = get_db()?;
     let mut result = match db
         .query(
@@ -4209,29 +4347,37 @@ async fn load_loudness_evidence_music_row(
     Ok(result.take(0)?)
 }
 
-async fn load_music_playback_identity(
-    record: &RecordId,
-) -> Result<Option<MusicPlaybackIdentityRow>> {
+async fn load_music_playback_identities(records: &[RecordId]) -> Result<HashMap<RecordId, String>> {
+    let records = unique_record_ids(records.iter());
+    if records.is_empty() {
+        return Ok(HashMap::new());
+    }
+    note_repo_db_op();
     let db = get_db()?;
     let mut result = match db
-        .query("SELECT canonical_music_id FROM ONLY $record;")
-        .bind(("record", record.clone()))
+        .query("SELECT id, canonical_music_id FROM $table WHERE id IN $records;")
+        .bind(("table", Table::from(Music::table_name())))
+        .bind(("records", records))
         .await
     {
         Ok(result) => match result.check() {
             Ok(result) => result,
             Err(error) => match DBError::from(error) {
-                DBError::MissingTable(_) | DBError::NotFound => return Ok(None),
+                DBError::MissingTable(_) => return Ok(HashMap::new()),
                 other => return Err(other.into()),
             },
         },
         Err(error) => match classify_db_error(&error.into()) {
-            DBError::MissingTable(_) | DBError::NotFound => return Ok(None),
+            DBError::MissingTable(_) => return Ok(HashMap::new()),
             other => return Err(other.into()),
         },
     };
 
-    Ok(result.take(0)?)
+    let rows: Vec<MusicPlaybackIdentityRow> = result.take(0)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.id, row.canonical_music_id))
+        .collect())
 }
 
 async fn delete_music_parent_edges(record: &RecordId) -> Result<()> {
@@ -4268,6 +4414,7 @@ async fn find_unique_record_id_by_string_field<T>(
 where
     T: ModelMeta,
 {
+    note_repo_db_op();
     let db = get_db()?;
     let mut result = match db
         .query("SELECT VALUE id FROM $table WHERE type::field($field) = $value LIMIT 2;")
@@ -4350,6 +4497,7 @@ async fn load_exclude_availability() -> Result<ExcludeAvailability> {
 }
 
 async fn load_exclude_availability_rows() -> Result<Vec<StoredExcludeOwnerAvailabilityRow>> {
+    note_repo_db_op();
     let db = get_db()?;
     let mut result = match db
         .query("SELECT owner_kind, owner_url, total_music_count, excluded_music_count FROM $table;")
@@ -4377,11 +4525,14 @@ async fn load_exclude_availability_rows() -> Result<Vec<StoredExcludeOwnerAvaila
 
 async fn refresh_exclude_availability_for_music_identity(music: &Music) -> Result<()> {
     let records = find_music_record_ids_by_canonical_id(&music.canonical_music_id).await?;
-    for record in records {
-        refresh_exclude_availability_for_music_record(&record).await?;
+    if records.is_empty() {
+        return Ok(());
     }
-
-    Ok(())
+    let parent_collections =
+        load_relation_in_ids_for_records("includes", &records, Collection::table_name()).await?;
+    let parent_groups =
+        load_relation_in_ids_for_records("grouped", &records, Group::table_name()).await?;
+    refresh_exclude_availability_for_owner_records(&parent_collections, &parent_groups).await
 }
 
 fn spawn_music_identity_exclude_availability_refresh(records: Vec<RecordId>, musics: Vec<Music>) {
@@ -4417,52 +4568,37 @@ async fn refresh_exclude_availability_for_music_record(record: &RecordId) -> Res
 }
 
 async fn load_group_ids_for_music_records(records: &[RecordId]) -> Result<Vec<RecordId>> {
-    let mut seen = HashSet::new();
-    let mut groups = Vec::new();
-
-    for record in records {
-        for group in load_music_group_ids(record).await? {
-            if seen.insert(group.clone()) {
-                groups.push(group);
-            }
-        }
-    }
-
-    Ok(groups)
+    load_relation_in_ids_for_records("grouped", records, Group::table_name()).await
 }
 
 async fn load_group_urls_for_records(records: &[RecordId]) -> Result<Vec<String>> {
-    let mut urls = Vec::new();
-
-    for record in records {
-        if let Some(group) = load_group_shell_row(record).await? {
-            urls.push(group.url);
-        }
-    }
-
-    Ok(urls)
+    let rows = load_group_shell_rows(unique_record_ids(records.iter())).await?;
+    Ok(unique_strings(rows.iter().map(|group| group.url.as_str())))
 }
 
 async fn refresh_exclude_availability_for_owner_records(
     collection_records: &[RecordId],
     group_records: &[RecordId],
 ) -> Result<()> {
-    for collection_record in collection_records {
-        refresh_exclude_availability_for_collection_record(collection_record).await?;
+    for collection_record in unique_record_ids(collection_records.iter()) {
+        refresh_exclude_availability_for_collection_record(&collection_record).await?;
     }
-    for group_record in group_records {
-        refresh_exclude_availability_for_group_record(group_record).await?;
+    for group_record in unique_record_ids(group_records.iter()) {
+        refresh_exclude_availability_for_group_record(&group_record).await?;
     }
 
     Ok(())
 }
 
 async fn delete_exclude_availability_for_missing_group_urls(urls: Vec<String>) -> Result<()> {
-    for url in urls {
-        let exists = find_unique_record_id_by_string_field::<Group>("url", &url)
-            .await?
-            .is_some();
-        if exists {
+    let unique_urls = unique_strings(urls.iter().map(String::as_str));
+    if unique_urls.is_empty() {
+        return Ok(());
+    }
+
+    let existing_urls = load_existing_group_urls(&unique_urls).await?;
+    for url in unique_urls {
+        if existing_urls.contains(&url) {
             continue;
         }
 
@@ -4470,6 +4606,35 @@ async fn delete_exclude_availability_for_missing_group_urls(urls: Vec<String>) -
     }
 
     Ok(())
+}
+
+async fn load_existing_group_urls(urls: &[String]) -> Result<HashSet<String>> {
+    if urls.is_empty() {
+        return Ok(HashSet::new());
+    }
+    note_repo_db_op();
+    let db = get_db()?;
+    let mut result = match db
+        .query("SELECT VALUE url FROM $table WHERE url IN $urls;")
+        .bind(("table", Table::from(Group::table_name())))
+        .bind(("urls", urls.to_vec()))
+        .await
+    {
+        Ok(result) => match result.check() {
+            Ok(result) => result,
+            Err(error) => match DBError::from(error) {
+                DBError::MissingTable(_) => return Ok(HashSet::new()),
+                other => return Err(other.into()),
+            },
+        },
+        Err(error) => match classify_db_error(&error.into()) {
+            DBError::MissingTable(_) => return Ok(HashSet::new()),
+            other => return Err(other.into()),
+        },
+    };
+
+    let existing: Vec<String> = result.take(0)?;
+    Ok(existing.into_iter().collect())
 }
 
 async fn refresh_exclude_availability_for_collection_record(record: &RecordId) -> Result<()> {
@@ -4484,19 +4649,7 @@ async fn refresh_exclude_availability_for_collection_record(record: &RecordId) -
         collection.url,
         "includes",
     )
-    .await?;
-
-    let music_records = load_collection_music_ids(record).await?;
-    let mut seen_groups = HashSet::<RecordId>::new();
-    for music_record in music_records {
-        for group_record in load_music_group_ids(&music_record).await? {
-            if seen_groups.insert(group_record.clone()) {
-                refresh_exclude_availability_for_group_record(&group_record).await?;
-            }
-        }
-    }
-
-    Ok(())
+    .await
 }
 
 async fn refresh_exclude_availability_for_group_record(record: &RecordId) -> Result<()> {
@@ -4522,16 +4675,41 @@ async fn refresh_exclude_availability_for_owner_record(
 ) -> Result<()> {
     let music_records = load_relation_out_ids(relation, owner_record, Music::table_name()).await?;
     let total_music_count = music_records.len() as u32;
-    let mut excluded_music_count = 0u32;
+    let excluded_music_count = if music_records.is_empty() {
+        0
+    } else {
+        let identities = load_music_playback_identities(&music_records).await?;
+        let unique_canonical_ids = unique_strings(identities.values().map(String::as_str));
+        let exclude_records = unique_canonical_ids
+            .iter()
+            .map(|canonical_music_id| {
+                RecordId::new(
+                    StoredExclude::table_name(),
+                    exclude_canonical_record_id(canonical_music_id).to_string(),
+                )
+            })
+            .collect();
+        let existing_exclude_records = load_existing_exclude_record_ids(exclude_records).await?;
 
-    for music_record in music_records {
-        if is_music_record_excluded_for_playback(&music_record, Music::table_name()).await? {
-            excluded_music_count += 1;
-        }
-    }
+        music_records
+            .iter()
+            .filter(|music_record| {
+                identities
+                    .get(*music_record)
+                    .is_some_and(|canonical_music_id| {
+                        let exclude_record = RecordId::new(
+                            StoredExclude::table_name(),
+                            exclude_canonical_record_id(canonical_music_id).to_string(),
+                        );
+                        existing_exclude_records.contains(&exclude_record)
+                    })
+            })
+            .count() as u32
+    };
 
     let id = exclude_availability_record_id(owner_kind, owner_record);
     let record = RecordId::new(StoredExcludeOwnerAvailability::table_name(), id.to_string());
+    note_repo_db_op();
     Repo::<StoredExcludeOwnerAvailability>::upsert_at(
         record,
         StoredExcludeOwnerAvailability {
@@ -4575,6 +4753,7 @@ async fn delete_exclude_availability_for_owner_url(
 }
 
 async fn delete_exclude_availability_record_id(record: RecordId) -> Result<()> {
+    note_repo_db_op();
     match Repo::<StoredExcludeOwnerAvailability>::delete_record(record).await {
         Ok(()) => Ok(()),
         Err(error) => match classify_db_error(&error) {
@@ -4589,6 +4768,7 @@ async fn load_relation_out_ids(
     record: &RecordId,
     out_table: &str,
 ) -> Result<Vec<RecordId>> {
+    note_repo_db_op();
     let db = get_db()?;
     let mut result = match db
         .query("SELECT VALUE out FROM $rel WHERE in = $record AND record::tb(out) = $out_table;")
@@ -4934,7 +5114,16 @@ struct RelationInEdgeRow {
 }
 
 #[derive(Debug, Clone, Deserialize, SurrealValue)]
+struct CanonicalLoudnessProfileRow {
+    canonical_music_id: String,
+    #[serde(default)]
+    loudness_profile: Option<LoudnessProfile>,
+}
+
+#[derive(Debug, Clone, Deserialize, SurrealValue)]
 struct MusicPlaybackIdentityRow {
+    #[serde(deserialize_with = "appdb::serde_utils::id::deserialize_record_id_or_compat_string")]
+    id: RecordId,
     canonical_music_id: String,
 }
 
