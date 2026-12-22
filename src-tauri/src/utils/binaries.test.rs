@@ -1,14 +1,19 @@
 use super::binaries::{
-    BinaryInstallState, BinaryMaintenanceActivity, GitHubLatestReleaseAsset,
-    GitHubReleaseAssetMatcher, ManagedBinary, RemoteIdentity, StagedBinary,
-    acquire_managed_binary_usage, activate_managed_binary_if_idle, activate_staged_binary,
-    binary_http_retry_delay, build_github_api_url, build_github_relay_url,
-    managed_binary_usage_snapshot, needs_install_or_update, parse_sha256, read_binary_version,
-    release_asset_matcher_matches, select_release_asset_name, should_retry_binary_http_status,
+    ArchiveKind, BinaryInstallState, BinaryMaintenanceActivity, DownloadPlan, GitHubLatestRelease,
+    GitHubLatestReleaseAsset, GitHubReleaseAssetMatcher, ManagedBinary, RemoteIdentity,
+    StagedBinary, acquire_managed_binary_usage, activate_managed_binary_if_idle,
+    activate_staged_binary, binary_http_retry_delay, build_ffmpeg_plan_for_target,
+    build_github_api_url, build_github_download_url, build_ytdlp_plan_from_release,
+    checksum_for_plan, managed_binary_usage_snapshot, needs_install_or_update,
+    parse_github_asset_digest, parse_sha256, read_binary_version, release_asset_matcher_matches,
+    select_release_asset_name, should_retry_binary_http_status, stage_binary_update_in_dir,
     with_binary_kind_lock,
 };
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -98,12 +103,12 @@ fn binary_version_probe_preserves_successful_ffmpeg_and_ytdlp_versions() {
 }
 
 #[test]
-fn build_github_relay_url_uses_single_canonical_base() {
-    let url = build_github_relay_url("yt-dlp", "yt-dlp", "releases/latest/download/yt-dlp.exe");
+fn build_github_download_url_uses_official_github_base() {
+    let url = build_github_download_url("yt-dlp", "yt-dlp", "releases/latest/download/yt-dlp.exe");
 
     assert_eq!(
         url,
-        "https://xget.r2g2.org/gh/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
     );
 }
 
@@ -187,9 +192,11 @@ fn select_release_asset_name_picks_the_current_release_asset_without_hardcoding_
     let assets = vec![
         GitHubLatestReleaseAsset {
             name: "ffmpeg-N-124055-gc67a4554d1-win64-gpl-shared.zip".to_string(),
+            ..Default::default()
         },
         GitHubLatestReleaseAsset {
             name: "ffmpeg-N-124055-gc67a4554d1-win64-gpl.zip".to_string(),
+            ..Default::default()
         },
     ];
 
@@ -205,15 +212,19 @@ fn select_release_asset_name_picks_full_static_zip_from_release_assets() {
     let assets = vec![
         GitHubLatestReleaseAsset {
             name: "ffmpeg-9.0.1-essentials_build.zip".to_string(),
+            ..Default::default()
         },
         GitHubLatestReleaseAsset {
             name: "ffmpeg-9.0.1-full_build-shared.zip".to_string(),
+            ..Default::default()
         },
         GitHubLatestReleaseAsset {
             name: "ffmpeg-9.0.1-full_build.7z".to_string(),
+            ..Default::default()
         },
         GitHubLatestReleaseAsset {
             name: "ffmpeg-9.0.1-full_build.zip".to_string(),
+            ..Default::default()
         },
     ];
 
@@ -499,6 +510,489 @@ fn activate_staged_binary_keeps_current_binary_when_staged_source_is_missing() {
         !state_path.exists(),
         "failed activation should not record the staged version"
     );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+struct MockHttpServer {
+    port: u16,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockHttpServer {
+    fn start(
+        handler: impl Fn(&str) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
+    ) -> Self {
+        let listener =
+            TcpListener::bind("127.0.0.1:0").expect("mock HTTP server should bind localhost");
+        let port = listener
+            .local_addr()
+            .expect("mock HTTP server should have local addr")
+            .port();
+        listener
+            .set_nonblocking(true)
+            .expect("mock HTTP server should be non-blocking");
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::clone(&shutdown);
+        let handler = Arc::new(handler);
+
+        let handle = thread::spawn(move || {
+            while !shutdown_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0_u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let (status, reason, body) = handler(path);
+                        let header = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            port,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockHttpServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn mock_http_client() -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("mock HTTP client should build")
+}
+
+#[test]
+fn parse_sha256_requires_exact_filename_and_rejects_suffix_collisions() {
+    let sums = "\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  evil-yt-dlp.exe\n\
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  subdir/yt-dlp.exe\n\
+cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  yt-dlp.exe extra\n";
+
+    assert_eq!(parse_sha256(sums, "yt-dlp.exe"), None);
+    assert_eq!(parse_sha256(sums, ""), None);
+
+    let binary_mode =
+        "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD *yt-dlp.exe\n";
+    assert_eq!(
+        parse_sha256(binary_mode, "yt-dlp.exe").as_deref(),
+        Some("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
+    );
+
+    let dot_slash =
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee  ./yt-dlp.exe\n";
+    assert_eq!(
+        parse_sha256(dot_slash, "yt-dlp.exe").as_deref(),
+        Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+    );
+}
+
+#[test]
+fn parse_github_asset_digest_validates_sha256_prefix_and_hex() {
+    let valid = GitHubLatestReleaseAsset {
+        name: "ffmpeg.zip".to_string(),
+        digest: Some(
+            "sha256:ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789".to_string(),
+        ),
+        ..Default::default()
+    };
+    assert_eq!(
+        parse_github_asset_digest(&valid).unwrap().as_deref(),
+        Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+    );
+
+    let missing = GitHubLatestReleaseAsset {
+        name: "ffmpeg.zip".to_string(),
+        digest: None,
+        ..Default::default()
+    };
+    assert_eq!(parse_github_asset_digest(&missing).unwrap(), None);
+
+    let wrong_algo = GitHubLatestReleaseAsset {
+        name: "ffmpeg.zip".to_string(),
+        digest: Some("md5:0123456789abcdef".to_string()),
+        ..Default::default()
+    };
+    assert!(parse_github_asset_digest(&wrong_algo).is_err());
+
+    let short_hex = GitHubLatestReleaseAsset {
+        name: "ffmpeg.zip".to_string(),
+        digest: Some("sha256:abcd".to_string()),
+        ..Default::default()
+    };
+    assert!(parse_github_asset_digest(&short_hex).is_err());
+}
+
+#[test]
+fn ytdlp_plan_uses_official_github_urls_for_binary_and_checksums() {
+    let hash = "1111111111111111111111111111111111111111111111111111111111111111";
+    let release = GitHubLatestRelease {
+        assets: vec![
+            GitHubLatestReleaseAsset {
+                name: "yt-dlp_linux".to_string(),
+                digest: Some(format!("sha256:{hash}")),
+                browser_download_url: Some(
+                    "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux"
+                        .to_string(),
+                ),
+            },
+            GitHubLatestReleaseAsset {
+                name: "SHA2-256SUMS".to_string(),
+                digest: None,
+                browser_download_url: Some(
+                    "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/SHA2-256SUMS"
+                        .to_string(),
+                ),
+            },
+        ],
+    };
+
+    let plan = build_ytdlp_plan_from_release("linux", "x86_64", &release)
+        .expect("yt-dlp plan should resolve");
+    assert!(plan.download_url.starts_with("https://github.com/"));
+    assert!(
+        plan.checksum_url
+            .as_deref()
+            .unwrap()
+            .starts_with("https://github.com/")
+    );
+    assert!(!plan.download_url.contains("xget.r2g2.org"));
+    assert!(!plan.checksum_url.as_deref().unwrap().contains("xget.r2g2.org"));
+    assert_eq!(plan.expected_sha256.as_deref(), Some(hash));
+    assert_eq!(plan.checksum_asset_name.as_deref(), Some("yt-dlp_linux"));
+}
+
+#[test]
+fn ffmpeg_plans_require_verified_digests_across_all_platforms() {
+    let win_hash = "2222222222222222222222222222222222222222222222222222222222222222";
+    let win_plan = build_ffmpeg_plan_for_target("windows", "x86_64", |owner, repo| {
+        assert_eq!((owner, repo), ("GyanD", "codexffmpeg"));
+        Ok(GitHubLatestRelease {
+            assets: vec![GitHubLatestReleaseAsset {
+                name: "ffmpeg-9.1-full_build.zip".to_string(),
+                digest: Some(format!("sha256:{win_hash}")),
+                browser_download_url: Some(
+                    "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build.zip"
+                        .to_string(),
+                ),
+            }],
+        })
+    })
+    .expect("windows ffmpeg plan should include verified digest");
+    assert!(win_plan.download_url.starts_with("https://github.com/"));
+    assert_eq!(win_plan.expected_sha256.as_deref(), Some(win_hash));
+
+    // Windows must fail closed when digest is missing
+    let win_missing = build_ffmpeg_plan_for_target("windows", "x86_64", |_, _| {
+        Ok(GitHubLatestRelease {
+            assets: vec![GitHubLatestReleaseAsset {
+                name: "ffmpeg-9.1-full_build.zip".to_string(),
+                digest: None,
+                browser_download_url: None,
+            }],
+        })
+    });
+    assert!(win_missing.is_err());
+
+    // Linux x86_64 and aarch64
+    let linux_hash = "3333333333333333333333333333333333333333333333333333333333333333";
+    for (arch, asset_name) in [
+        ("x86_64", "ffmpeg-master-latest-linux64-gpl.tar.xz"),
+        ("aarch64", "ffmpeg-master-latest-linuxarm64-gpl.tar.xz"),
+    ] {
+        let plan = build_ffmpeg_plan_for_target("linux", arch, |owner, repo| {
+            assert_eq!((owner, repo), ("BtbN", "FFmpeg-Builds"));
+            Ok(GitHubLatestRelease {
+                assets: vec![
+                    GitHubLatestReleaseAsset {
+                        name: asset_name.to_string(),
+                        digest: Some(format!("sha256:{linux_hash}")),
+                        browser_download_url: Some(format!(
+                            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/{asset_name}"
+                        )),
+                    },
+                    GitHubLatestReleaseAsset {
+                        name: "checksums.sha256".to_string(),
+                        digest: None,
+                        browser_download_url: Some(
+                            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256"
+                                .to_string(),
+                        ),
+                    },
+                ],
+            })
+        })
+        .expect("linux ffmpeg plan should include verified checksums");
+        assert!(plan.download_url.starts_with("https://github.com/"));
+        assert!(
+            plan.checksum_url
+                .as_deref()
+                .unwrap()
+                .starts_with("https://github.com/")
+        );
+        assert_eq!(plan.expected_sha256.as_deref(), Some(linux_hash));
+        assert_eq!(plan.checksum_asset_name.as_deref(), Some(asset_name));
+    }
+
+    // Linux must fail closed when neither digest nor checksums.sha256 is present
+    let linux_missing = build_ffmpeg_plan_for_target("linux", "x86_64", |_, _| {
+        Ok(GitHubLatestRelease {
+            assets: vec![GitHubLatestReleaseAsset {
+                name: "ffmpeg-master-latest-linux64-gpl.tar.xz".to_string(),
+                digest: None,
+                browser_download_url: None,
+            }],
+        })
+    });
+    assert!(linux_missing.is_err());
+
+    // macOS arm64 and x86_64 must use pinned release hashes, not unverified snapshot URLs
+    for arch in ["aarch64", "x86_64"] {
+        let plan = build_ffmpeg_plan_for_target("macos", arch, |_, _| {
+            panic!("macos ffmpeg plan should not query GitHub API");
+        })
+        .expect("macos ffmpeg plan should resolve with pinned digest");
+        assert!(!plan.download_url.contains("snapshot"));
+        assert!(!plan.download_url.contains("evermeet.cx/ffmpeg/get/zip"));
+        assert!(
+            plan.expected_sha256
+                .as_deref()
+                .is_some_and(|h| h.len() == 64)
+        );
+    }
+}
+
+#[test]
+fn stage_binary_update_fails_closed_when_checksum_returns_404_and_never_executes_binary() {
+    let root = temp_binary_test_dir("stage-404");
+    let canary = root.join("canary-executed");
+    let canary_script = format!(
+        "#!/bin/sh\ntouch '{}'\nprintf '2026.12.12'\n",
+        canary.display()
+    );
+    let binary_bytes = canary_script.into_bytes();
+
+    let server = MockHttpServer::start(move |path| {
+        if path.ends_with("/SHA2-256SUMS") {
+            (404, "Not Found", b"not found".to_vec())
+        } else {
+            (200, "OK", binary_bytes.clone())
+        }
+    });
+
+    let plan = DownloadPlan {
+        install_name: "yt-dlp",
+        expected_sha256: None,
+        checksum_asset_name: Some("yt-dlp_linux".to_string()),
+        download_url: format!(
+            "http://127.0.0.1:{}/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux",
+            server.port
+        ),
+        checksum_url: Some(format!(
+            "http://127.0.0.1:{}/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS",
+            server.port
+        )),
+        archive_kind: ArchiveKind::Raw,
+    };
+
+    let client = mock_http_client();
+    let result = stage_binary_update_in_dir(&root, ManagedBinary::YtDlp, &plan, &client);
+    assert!(result.is_err(), "HTTP 404 on SHA2-256SUMS must fail closed");
+    assert!(
+        !canary.exists(),
+        "unverified binary must never be executed when checksum fetch fails"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stage_binary_update_fails_closed_on_malformed_checksums_and_never_executes_binary() {
+    let root = temp_binary_test_dir("stage-malformed-sums");
+    let canary = root.join("canary-executed");
+    let binary_bytes = format!(
+        "#!/bin/sh\ntouch '{}'\nprintf '2026.12.12'\n",
+        canary.display()
+    )
+    .into_bytes();
+
+    let server = MockHttpServer::start(move |path| {
+        if path.ends_with("/SHA2-256SUMS") {
+            (200, "OK", b"not-a-valid-sha256  yt-dlp_linux\n".to_vec())
+        } else {
+            (200, "OK", binary_bytes.clone())
+        }
+    });
+
+    let plan = DownloadPlan {
+        install_name: "yt-dlp",
+        expected_sha256: None,
+        checksum_asset_name: Some("yt-dlp_linux".to_string()),
+        download_url: format!("http://127.0.0.1:{}/yt-dlp_linux", server.port),
+        checksum_url: Some(format!("http://127.0.0.1:{}/SHA2-256SUMS", server.port)),
+        archive_kind: ArchiveKind::Raw,
+    };
+
+    let client = mock_http_client();
+    let result = stage_binary_update_in_dir(&root, ManagedBinary::YtDlp, &plan, &client);
+    assert!(result.is_err(), "malformed SHA2-256SUMS must fail closed");
+    assert!(
+        !canary.exists(),
+        "unverified binary must never be executed when checksum file is malformed"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stage_binary_update_fails_closed_when_ffmpeg_plan_lacks_digest() {
+    let root = temp_binary_test_dir("stage-missing-digest");
+    let canary = root.join("canary-executed");
+    let binary_bytes = format!(
+        "#!/bin/sh\ntouch '{}'\nprintf 'ffmpeg version 9.1 Copyright'\n",
+        canary.display()
+    )
+    .into_bytes();
+
+    let server = MockHttpServer::start(move |_| (200, "OK", binary_bytes.clone()));
+
+    let plan = DownloadPlan {
+        install_name: "ffmpeg",
+        expected_sha256: None,
+        checksum_asset_name: None,
+        download_url: format!("http://127.0.0.1:{}/ffmpeg.zip", server.port),
+        checksum_url: None,
+        archive_kind: ArchiveKind::Zip,
+    };
+
+    let client = mock_http_client();
+    assert!(checksum_for_plan(&client, &plan).is_err());
+    let result = stage_binary_update_in_dir(&root, ManagedBinary::Ffmpeg, &plan, &client);
+    assert!(result.is_err(), "plan without digest must fail closed");
+    assert!(
+        !canary.exists(),
+        "unverified ffmpeg binary must never be executed"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stage_binary_update_rejects_mismatched_sha256_deletes_staged_file_and_never_executes() {
+    let root = temp_binary_test_dir("stage-mismatch");
+    let canary = root.join("canary-executed");
+    let binary_bytes = format!(
+        "#!/bin/sh\ntouch '{}'\nprintf '2026.12.12'\n",
+        canary.display()
+    )
+    .into_bytes();
+    let wrong_hash = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    let server = MockHttpServer::start(move |path| {
+        if path.ends_with("/SHA2-256SUMS") {
+            (
+                200,
+                "OK",
+                format!("{wrong_hash}  yt-dlp_linux\n").into_bytes(),
+            )
+        } else {
+            (200, "OK", binary_bytes.clone())
+        }
+    });
+
+    let plan = DownloadPlan {
+        install_name: "yt-dlp",
+        expected_sha256: None,
+        checksum_asset_name: Some("yt-dlp_linux".to_string()),
+        download_url: format!("http://127.0.0.1:{}/yt-dlp_linux", server.port),
+        checksum_url: Some(format!("http://127.0.0.1:{}/SHA2-256SUMS", server.port)),
+        archive_kind: ArchiveKind::Raw,
+    };
+
+    let client = mock_http_client();
+    let err = stage_binary_update_in_dir(&root, ManagedBinary::YtDlp, &plan, &client)
+        .err()
+        .expect("sha256 mismatch must fail closed");
+    assert!(err.contains("sha256 mismatch"), "unexpected error: {err}");
+    assert!(
+        !canary.exists(),
+        "binary with mismatched sha256 must never be executed"
+    );
+    assert!(
+        !root.join("yt-dlp.staged").exists(),
+        "staged directory should be cleaned up on sha256 mismatch"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn stage_binary_update_succeeds_when_sha256_matches_checksum_file() {
+    let root = temp_binary_test_dir("stage-valid");
+    let binary_bytes = b"#!/bin/sh\nprintf '2026.12.12'\n".to_vec();
+    let valid_hash = sha256_hex(&binary_bytes);
+    let sums_body = format!("{valid_hash}  yt-dlp_linux\n").into_bytes();
+
+    let server = MockHttpServer::start(move |path| {
+        if path.ends_with("/SHA2-256SUMS") {
+            (200, "OK", sums_body.clone())
+        } else {
+            (200, "OK", binary_bytes.clone())
+        }
+    });
+
+    let plan = DownloadPlan {
+        install_name: "yt-dlp",
+        expected_sha256: Some(valid_hash),
+        checksum_asset_name: Some("yt-dlp_linux".to_string()),
+        download_url: format!("http://127.0.0.1:{}/yt-dlp_linux", server.port),
+        checksum_url: Some(format!("http://127.0.0.1:{}/SHA2-256SUMS", server.port)),
+        archive_kind: ArchiveKind::Raw,
+    };
+
+    let client = mock_http_client();
+    let staged = stage_binary_update_in_dir(&root, ManagedBinary::YtDlp, &plan, &client)
+        .expect("verified binary should stage successfully");
+    assert_eq!(staged.version, "2026.12.12");
+    assert!(staged.executable_path.exists());
 
     let _ = std::fs::remove_dir_all(&root);
 }
