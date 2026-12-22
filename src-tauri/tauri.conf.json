@@ -10,7 +10,7 @@
     "beforeBuildCommand": "bun run sidecar:build && bun run build"
   },
   "app": {
-    "withGlobalTauri": true,
+    "withGlobalTauri": false,
     "macOSPrivateApi": true,
     "windows": [
       {
@@ -32,14 +32,22 @@
     ],
     "security": {
       "csp": {
-        "default-src": "'self' webkit-pdfjs-viewer: asset: http://asset.localhost blob: data: filesystem: http: https: tauri:",
-        "connect-src": "'self' ipc: http://ipc.localhost ws: wss: http: https: tauri:",
-        "img-src": "'self' asset: http://asset.localhost blob: data: filesystem: http: https: tauri:",
-        "style-src": "'self' 'unsafe-inline' http: https: tauri:"
+        "default-src": "'self' tauri:",
+        "script-src": "'self'",
+        "connect-src": "'self' ipc: http://ipc.localhost tauri:",
+        "img-src": "'self' data: tauri:",
+        "style-src": "'self' 'unsafe-inline' tauri:"
+      },
+      "devCsp": {
+        "default-src": "'self' tauri:",
+        "script-src": "'self'",
+        "connect-src": "'self' ipc: http://ipc.localhost ws://localhost:3000 tauri:",
+        "img-src": "'self' data: tauri:",
+        "style-src": "'self' 'unsafe-inline' tauri:"
       },
       "assetProtocol": {
-        "enable": true,
-        "scope": ["$APPDATA/**", "$RESOURCE/../**", "**"]
+        "enable": false,
+        "scope": []
       }
     }
   },

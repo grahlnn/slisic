@@ -79,7 +79,6 @@ pub fn run() {
             utils::window::discard_prewarm_window,
             utils::window::record_renderer_bootstrap_ready,
             utils::window::create_window,
-            utils::sidecar::run_bun_hello_sidecar,
             domain::meta::get_meta_info,
             domain::meta::save_meta_info,
             domain::playlists::check_list,
@@ -181,7 +180,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_os::init())
-        .plugin(tauri_plugin_shell::init())
         .on_window_event(|window, event| {
             let label = window.label().to_string();
             let app = window.app_handle();

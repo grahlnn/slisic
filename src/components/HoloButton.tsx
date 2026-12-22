@@ -403,7 +403,7 @@ export function HoloButton({
       type={type}
       aria-label={ariaLabel ?? (label || undefined)}
       className={cn(
-        "group relative isolate inline-flex items-center justify-center overflow-hidden whitespace-nowrap select-none outline-none",
+        "group relative isolate inline-flex items-center justify-center overflow-hidden whitespace-nowrap select-none",
         "transform-[translateZ(0)] will-change-transform",
         className,
       )}

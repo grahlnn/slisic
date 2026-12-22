@@ -83,6 +83,7 @@ export interface MusicSpectrumEditorProps {
     commitPlaybackStatus?: TrackSpectrumPlaybackStatusCommit,
   ) => void;
   onPlaybackControlReady?: (control: TrackSpectrumPlaybackControl | null) => void;
+  onPlaybackStatusChange?: TrackSpectrumPlaybackStatusCommit;
   onNewTitleActivate?: () => void;
   onTitleChange: (value: string) => void;
 }
@@ -141,7 +142,7 @@ export function resolveMusicSpectrumFloatingActionPlacementClassName(
 }
 
 export function resolveMusicSpectrumRowHoverActionClassName() {
-  return "opacity-0 transition-opacity duration-300 group-hover/spectrum-music-row:opacity-100";
+  return "opacity-0 transition-opacity duration-300 group-hover/spectrum-music-row:opacity-100 group-focus-within/spectrum-music-row:opacity-100 focus-within:opacity-100";
 }
 
 export function resolveMusicSpectrumTitleTextClassName() {
@@ -170,6 +171,7 @@ export const MusicSpectrumEditor = forwardRef<EditableTitleHandle, MusicSpectrum
       onReset,
       onSelectionCommit,
       onPlaybackControlReady,
+      onPlaybackStatusChange,
       onNewTitleActivate,
       onTitleChange,
     },
@@ -235,6 +237,7 @@ export const MusicSpectrumEditor = forwardRef<EditableTitleHandle, MusicSpectrum
                   renderDataStore={waveformRenderDataStore}
                   selection={selection}
                   onPlaybackControlReady={onPlaybackControlReady}
+                  onPlaybackStatusChange={onPlaybackStatusChange}
                   onSelectionCommit={onSelectionCommit}
                 />
               </motion.div>

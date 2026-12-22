@@ -30,12 +30,16 @@ import {
 import {
   crabSpectrumPlaybackSessionPorts,
   createSpectrumPlaybackSession,
+  createSpectrumPlaybackStatusPoller,
+  fanOutSpectrumPlaybackStatusToControls,
   resolvePlaybackAbsolutePositionMs,
   resolveSpectrumPlaybackStatusIdentity,
   resolveSpectrumPlaybackActionSnapshotFromStatus,
   resolveSpectrumPlaybackResumePointFromStatus,
+  syncSpectrumPlaybackControlWithStatus,
   type SpectrumPlaybackResumePoint,
   type SpectrumPlaybackSessionStatus,
+  type SpectrumPlaybackStatusPoller,
 } from "./SpectrumPlaybackSession";
 import { SPECTRUM_PLAYBACK_STATUS_POLL_MS } from "./SpectrumPlaybackAction";
 import { usePageRenderFreeze } from "../usePageRenderFreeze";
@@ -254,6 +258,8 @@ export function SpectrumPage() {
   const editableTitleRefs = useRef(new Map<string, EditableTitleHandle>());
   const playbackResumeByIdentityRef = useRef(new Map<string, SpectrumPlaybackResumePoint>());
   const playbackControlByIdentityRef = useRef(new Map<string, TrackSpectrumPlaybackControl>());
+  const latestPlaybackStatusRef = useRef<SpectrumPlaybackSessionStatus>(null);
+  const playbackPollerRef = useRef<SpectrumPlaybackStatusPoller | null>(null);
   const pageExitStartedRef = useRef(false);
   const [isBackNavigationPending, setIsBackNavigationPending] = useState(false);
   const playbackActionSnapshotRef = useRef<SpectrumPlaybackActionSnapshot | null>(null);
@@ -427,7 +433,7 @@ export function SpectrumPage() {
           statusPlaybackStartMs: status?.playback_start_ms ?? null,
           statusPlaybackEndMs: status?.playback_end_ms ?? null,
         });
-        commitPlaybackActionSnapshot(status);
+        syncExternalPlaybackStatus(status);
         commitPlaybackStatus?.(status);
       })
       .catch((error) => {
@@ -629,14 +635,25 @@ export function SpectrumPage() {
       const control = playbackControlByIdentityRef.current.get(identity.key);
       const status = control?.commitImmediatePause();
       if (status) {
+        latestPlaybackStatusRef.current = status;
         rememberPlaybackResumePoint(identity, status);
         commitPlaybackActionSnapshot(status);
+        playbackPollerRef.current?.syncStatus(status);
       }
       const paused = await playbackSession.pause();
       if (!paused) {
         const restoredStatus = await playbackSession.readStatus();
-        control?.commitPlaybackStatus(restoredStatus);
-        commitPlaybackActionSnapshot(restoredStatus);
+        syncExternalPlaybackStatus(restoredStatus);
+      } else if (!status) {
+        const pausedStatus =
+          latestPlaybackStatusRef.current !== null
+            ? {
+                ...latestPlaybackStatusRef.current,
+                paused: true,
+              }
+            : null;
+        latestPlaybackStatusRef.current = pausedStatus;
+        playbackPollerRef.current?.syncStatus(pausedStatus);
       }
       return;
     } else {
@@ -660,7 +677,7 @@ export function SpectrumPage() {
         musicName: editor.titleValue,
         positionMs: resume?.positionMs ?? identity.startMs,
       });
-      commitPlaybackActionSnapshot(status);
+      syncExternalPlaybackStatus(status);
     }
   }
 
@@ -676,6 +693,11 @@ export function SpectrumPage() {
     }
 
     playbackControlByIdentityRef.current.set(identity.key, control);
+    syncSpectrumPlaybackControlWithStatus({
+      control,
+      identityKey: identity.key,
+      status: latestPlaybackStatusRef.current,
+    });
   }
 
   function handleActivateNewTitle(id: string) {
@@ -709,38 +731,66 @@ export function SpectrumPage() {
     },
     [commitPlaybackActionSnapshotValue],
   );
+  const commitPolledPlaybackStatus = useCallback(
+    (status: SpectrumPlaybackSessionStatus) => {
+      latestPlaybackStatusRef.current = status;
+      commitPlaybackActionSnapshot(status);
+      fanOutSpectrumPlaybackStatusToControls({
+        controls: playbackControlByIdentityRef.current,
+        status,
+      });
+    },
+    [commitPlaybackActionSnapshot],
+  );
+  const syncExternalPlaybackStatus = useCallback(
+    (status: SpectrumPlaybackSessionStatus) => {
+      commitPolledPlaybackStatus(status);
+      playbackPollerRef.current?.syncStatus(status);
+    },
+    [commitPolledPlaybackStatus],
+  );
 
   useLayoutEffect(() => {
-    let disposed = false;
-
-    async function refresh() {
-      try {
-        const status = await playbackSession.readStatus();
-        if (!disposed) {
-          commitPlaybackActionSnapshot(status);
-        }
-      } catch (error) {
-        if (!disposed) {
-          console.error("Failed to refresh spectrum playback status", error);
-          commitPlaybackActionSnapshot(null);
-        }
-      }
-    }
-
     if (isPageExiting) {
-      return () => {
-        disposed = true;
-      };
+      playbackPollerRef.current = null;
+      return undefined;
     }
 
-    void refresh();
-    const intervalId = window.setInterval(refresh, SPECTRUM_PLAYBACK_STATUS_POLL_MS);
+    const poller = createSpectrumPlaybackStatusPoller({
+      isDocumentHidden: () => document.hidden,
+      onError: (error) => {
+        console.error("Failed to refresh spectrum playback status", error);
+      },
+      onStatus: commitPolledPlaybackStatus,
+      pollIntervalMs: SPECTRUM_PLAYBACK_STATUS_POLL_MS,
+      readStatus: () => playbackSession.readStatus(),
+      timer: {
+        clearTimeout: (id: number) => window.clearTimeout(id),
+        setTimeout: (callback, delayMs) => window.setTimeout(callback, delayMs),
+      },
+    });
+    playbackPollerRef.current = poller;
+
+    const handleVisibilityChange = () => {
+      poller.handleVisibilityChange();
+    };
+    const handleWindowFocus = () => {
+      poller.handleWindowFocus();
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("focus", handleWindowFocus);
+    void poller.refresh();
 
     return () => {
-      disposed = true;
-      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("focus", handleWindowFocus);
+      poller.dispose();
+      if (playbackPollerRef.current === poller) {
+        playbackPollerRef.current = null;
+      }
     };
-  }, [commitPlaybackActionSnapshot, isPageExiting, playbackSession]);
+  }, [commitPolledPlaybackStatus, isPageExiting, playbackSession]);
 
   return (
     <div
@@ -786,6 +836,7 @@ export function SpectrumPage() {
             onDelete={(id) => appLogicAction.deleteSpectrumMusic(id)}
             onPlaybackAction={handleSpectrumPlaybackAction}
             onPlaybackControlReady={handlePlaybackControlReady}
+            onPlaybackStatusChange={syncExternalPlaybackStatus}
             onReset={(id) => appLogicAction.resetSpectrumMusicDraft(id)}
             onSelectionCommit={handleSpectrumSelectionCommit}
             onTitleChange={(id, name) =>

@@ -912,9 +912,9 @@ export const EditableTitle = forwardRef<EditableTitleHandle, EditableTitleProps>
             onKeyUp={(event) => commitInputCursor(event.currentTarget)}
             onSelect={(event) => commitInputCursor(event.currentTarget)}
             className={cn(
-              "absolute inset-0 block h-full w-full resize-none overflow-hidden bg-transparent",
+              "absolute inset-0 block h-full w-full resize-none overflow-hidden rounded-sm bg-transparent focus-visible:z-30",
               inputReadOnly ? "pointer-events-none" : "pointer-events-auto cursor-text",
-              "whitespace-pre-wrap wrap-break-word text-transparent outline-none",
+              "whitespace-pre-wrap wrap-break-word text-transparent",
               titleNativeHoverEnabled
                 ? collectionTitleTextClassName
                 : collectionTitleTextStaticClassName,
@@ -1002,7 +1002,10 @@ export const EditableTitle = forwardRef<EditableTitleHandle, EditableTitleProps>
                 event.preventDefault();
               }}
               onClick={activateNewTitle}
-              className={cn("absolute inset-0 z-20 border-0 bg-transparent p-0", "cursor-default")}
+              className={cn(
+                "absolute inset-0 z-20 rounded-sm border-0 bg-transparent p-0",
+                "cursor-default",
+              )}
             />
           )}
           {focusHitSlopWidthClassName && (
