@@ -43,6 +43,26 @@ const PLAYLIST_PLAYBACK_RANDOM_MIN_TRACK_PROBE_LIMIT: usize = 8;
 const PLAYLIST_PLAYBACK_RANDOM_MAX_TRACK_PROBE_LIMIT: usize = 128;
 pub const BUILTIN_LIKES_PLAYLIST_NAME: &str = "__slisic_builtin_likes__";
 
+#[cfg(test)]
+static PLAYBACK_LOADER_QUERY_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_playback_loader_query_count() {
+    PLAYBACK_LOADER_QUERY_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn playback_loader_query_count() -> usize {
+    PLAYBACK_LOADER_QUERY_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[inline]
+fn record_playback_loader_query() {
+    #[cfg(test)]
+    PLAYBACK_LOADER_QUERY_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 #[derive(Debug, Clone)]
 struct CollectionWriteOwnerScope {
     url: String,
@@ -2785,6 +2805,7 @@ async fn load_group_parent_collection_record_rows(
 }
 
 async fn load_collection_shell_row(record: &RecordId) -> Result<Option<CollectionShellRow>> {
+    record_playback_loader_query();
     let db = get_db()?;
     let mut result = match db
         .query("SELECT id, name, url, folder, last_updated, enable_updates FROM ONLY $record;")
@@ -2870,18 +2891,24 @@ async fn append_collection_playback_track_sources(
             }
 
             let row_count = rows.len();
-            let groups =
-                load_music_groups_for_playback(rows.iter().map(|row| &row.music_record)).await?;
+            let canonical_music_ids = rows
+                .iter()
+                .map(|row| row.canonical_music_id.clone())
+                .collect::<Vec<_>>();
+            let (groups, excluded_canonical_music_ids) = tokio::try_join!(
+                load_music_groups_for_playback(rows.iter().map(|row| &row.music_record)),
+                load_excluded_canonical_music_ids(&canonical_music_ids),
+            )?;
             for row in rows {
+                if excluded_canonical_music_ids.contains(&row.canonical_music_id) {
+                    continue;
+                }
                 let Some(group) = groups.get(&row.music_record).cloned() else {
                     continue;
                 };
                 let Some(music) = playable_track_music_from_relation_row(row, group) else {
                     continue;
                 };
-                if is_music_canonical_id_excluded(&music.canonical_music_id).await? {
-                    continue;
-                }
                 append_playback_track_source(collection, music, seen, sources);
                 if sources.len() >= limit {
                     return Ok(());
@@ -2936,11 +2963,18 @@ async fn append_group_playback_track_sources(
             }
 
             let row_count = rows.len();
-            let source_collections = load_music_source_collections_for_playback(
-                rows.iter().map(|row| &row.music_record),
-            )
-            .await?;
+            let canonical_music_ids = rows
+                .iter()
+                .map(|row| row.canonical_music_id.clone())
+                .collect::<Vec<_>>();
+            let (source_collections, excluded_canonical_music_ids) = tokio::try_join!(
+                load_music_source_collections_for_playback(rows.iter().map(|row| &row.music_record)),
+                load_excluded_canonical_music_ids(&canonical_music_ids),
+            )?;
             for row in rows {
+                if excluded_canonical_music_ids.contains(&row.canonical_music_id) {
+                    continue;
+                }
                 let Some(collections) = source_collections.get(&row.music_record) else {
                     continue;
                 };
@@ -2954,9 +2988,6 @@ async fn append_group_playback_track_sources(
                     ) else {
                         continue;
                     };
-                    if is_music_canonical_id_excluded(&music.canonical_music_id).await? {
-                        continue;
-                    }
                     append_playback_track_source_from_folder(
                         &collection.folder,
                         music,
@@ -2996,10 +3027,18 @@ async fn append_extra_playback_track_sources(
         .map(|extra| extra.record.clone())
         .collect::<Vec<_>>();
     let rows = load_record_playable_track_rows(records, liked_only).await?;
-    let source_collections =
-        load_music_source_collections_for_playback(rows.iter().map(|row| &row.music_record))
-            .await?;
-    let groups = load_music_groups_for_playback(rows.iter().map(|row| &row.music_record)).await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let canonical_music_ids = rows
+        .iter()
+        .map(|row| row.canonical_music_id.clone())
+        .collect::<Vec<_>>();
+    let (source_collections, groups, excluded_canonical_music_ids) = tokio::try_join!(
+        load_music_source_collections_for_playback(rows.iter().map(|row| &row.music_record)),
+        load_music_groups_for_playback(rows.iter().map(|row| &row.music_record)),
+        load_excluded_canonical_music_ids(&canonical_music_ids),
+    )?;
     let mut rows_by_record = rows
         .into_iter()
         .map(|row| (row.music_record.clone(), row))
@@ -3009,7 +3048,7 @@ async fn append_extra_playback_track_sources(
         let Some(row) = rows_by_record.remove(&extra.record) else {
             continue;
         };
-        if is_music_canonical_id_excluded(&row.canonical_music_id).await? {
+        if excluded_canonical_music_ids.contains(&row.canonical_music_id) {
             continue;
         }
         let Some(collection) = source_collections
@@ -3054,14 +3093,21 @@ async fn append_random_collection_playback_track_sources(
     if rows.is_empty() {
         return Ok(());
     }
-    let groups = load_music_groups_for_playback(rows.iter().map(|row| &row.music_record)).await?;
+    let canonical_music_ids = rows
+        .iter()
+        .map(|row| row.canonical_music_id.clone())
+        .collect::<Vec<_>>();
+    let (groups, excluded_canonical_music_ids) = tokio::try_join!(
+        load_music_groups_for_playback(rows.iter().map(|row| &row.music_record)),
+        load_excluded_canonical_music_ids(&canonical_music_ids),
+    )?;
 
     for row in rows {
         if sources.len() >= target_len {
             return Ok(());
         }
 
-        if is_music_canonical_id_excluded(&row.canonical_music_id).await? {
+        if excluded_canonical_music_ids.contains(&row.canonical_music_id) {
             continue;
         }
 
@@ -3104,16 +3150,21 @@ async fn append_random_group_playback_track_sources(
     if rows.is_empty() {
         return Ok(());
     }
-    let source_collections =
-        load_music_source_collections_for_playback(rows.iter().map(|row| &row.music_record))
-            .await?;
+    let canonical_music_ids = rows
+        .iter()
+        .map(|row| row.canonical_music_id.clone())
+        .collect::<Vec<_>>();
+    let (source_collections, excluded_canonical_music_ids) = tokio::try_join!(
+        load_music_source_collections_for_playback(rows.iter().map(|row| &row.music_record)),
+        load_excluded_canonical_music_ids(&canonical_music_ids),
+    )?;
 
     for row in rows {
         if sources.len() >= target_len {
             return Ok(());
         }
 
-        if is_music_canonical_id_excluded(&row.canonical_music_id).await? {
+        if excluded_canonical_music_ids.contains(&row.canonical_music_id) {
             continue;
         }
 
@@ -3140,43 +3191,6 @@ async fn append_random_group_playback_track_sources(
     }
 
     Ok(())
-}
-
-async fn load_extra_playback_track_source(
-    extra: &PlaylistPlaybackExtraRef,
-    liked_only: bool,
-) -> Result<Option<PlaylistPlaybackTrackSource>> {
-    let mut rows = load_record_playable_track_rows(vec![extra.record.clone()], liked_only).await?;
-    let Some(row) = rows.pop() else {
-        return Ok(None);
-    };
-
-    if is_music_canonical_id_excluded(&row.canonical_music_id).await? {
-        return Ok(None);
-    }
-
-    let collections = load_music_source_collections_for_playback([&row.music_record]).await?;
-    let Some(collection) = collections
-        .get(&row.music_record)
-        .and_then(|collections| collections.first())
-    else {
-        return Ok(None);
-    };
-
-    let Some(group) = load_music_groups_for_playback([&row.music_record])
-        .await?
-        .remove(&row.music_record)
-    else {
-        return Ok(None);
-    };
-    let Some(music) = playable_track_music_from_record_row(row, group) else {
-        return Ok(None);
-    };
-
-    Ok(Some(project_playback_track_source_from_folder(
-        &collection.folder,
-        music,
-    )))
 }
 
 async fn load_model_member_music_rows(
@@ -3207,6 +3221,7 @@ async fn load_music_groups_with_parents_for_playback<'a>(
         return Ok(HashMap::new());
     }
 
+    record_playback_loader_query();
     let rows = match PlaylistMusicGroupView::query(PlaylistMusicGroupViewParams {
         music_records: records,
     })
@@ -3223,6 +3238,7 @@ async fn load_music_groups_with_parents_for_playback<'a>(
     }
 
     let group_records = unique_record_ids(rows.iter().map(|row| &row.group_record));
+    record_playback_loader_query();
     let parent_rows =
         match PlaylistGroupParentCollectionView::query(PlaylistGroupParentCollectionViewParams {
             group_records,
@@ -3295,6 +3311,7 @@ async fn load_excluded_canonical_music_ids(
         return Ok(HashSet::new());
     }
 
+    record_playback_loader_query();
     let db = get_db()?;
     let mut result = match db
         .query("SELECT VALUE id FROM $table WHERE id IN $records;")
@@ -3397,22 +3414,62 @@ async fn append_random_extra_playback_track_sources(
             .max(PLAYLIST_PLAYBACK_RANDOM_MIN_TRACK_PROBE_LIMIT)
             .min(PLAYLIST_PLAYBACK_RANDOM_MAX_TRACK_PROBE_LIMIT),
     );
-    for extra_index in playlist_playback_owner_attempt_order(selection.extra.len(), probe_limit) {
+    let sampled_indices = playlist_playback_owner_attempt_order(selection.extra.len(), probe_limit);
+    if sampled_indices.is_empty() {
+        return Ok(());
+    }
+
+    let sampled_records = sampled_indices
+        .iter()
+        .map(|&extra_index| selection.extra[extra_index].record.clone())
+        .collect::<Vec<_>>();
+    let rows = load_record_playable_track_rows(sampled_records, liked_only).await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    let canonical_music_ids = rows
+        .iter()
+        .map(|row| row.canonical_music_id.clone())
+        .collect::<Vec<_>>();
+    let (source_collections, groups_with_parents, excluded_canonical_music_ids) = tokio::try_join!(
+        load_music_source_collections_for_playback(rows.iter().map(|row| &row.music_record)),
+        load_music_groups_with_parents_for_playback(rows.iter().map(|row| &row.music_record)),
+        load_excluded_canonical_music_ids(&canonical_music_ids),
+    )?;
+    let mut rows_by_record = rows
+        .into_iter()
+        .map(|row| (row.music_record.clone(), row))
+        .collect::<HashMap<_, _>>();
+
+    for extra_index in sampled_indices {
         if sources.len() >= target_len {
             return Ok(());
         }
 
-        let Some(source) =
-            load_extra_playback_track_source(&selection.extra[extra_index], liked_only).await?
+        let extra = &selection.extra[extra_index];
+        let Some(row) = rows_by_record.remove(&extra.record) else {
+            continue;
+        };
+        if excluded_canonical_music_ids.contains(&row.canonical_music_id) {
+            continue;
+        }
+        let Some(collection) = source_collections
+            .get(&row.music_record)
+            .and_then(|collections| collections.first())
         else {
             continue;
         };
-        append_playback_track_source_from_folder(
-            &source.collection_folder,
-            source.music,
-            seen,
-            sources,
-        );
+        let Some(group) = groups_with_parents
+            .get(&row.music_record)
+            .and_then(|groups| first_group_from_current_groups(groups))
+        else {
+            continue;
+        };
+        let Some(music) = playable_track_music_from_record_row(row, group) else {
+            continue;
+        };
+        append_playback_track_source_from_folder(&collection.folder, music, seen, sources);
     }
 
     Ok(())
@@ -3435,6 +3492,7 @@ async fn load_relation_playable_track_rows(
         return Ok(vec![]);
     }
 
+    record_playback_loader_query();
     match PlaylistRelationPlayableTrackView::query(PlaylistRelationPlayableTrackViewParams {
         relation,
         owner_records,
@@ -3462,6 +3520,7 @@ async fn load_random_relation_playable_track_rows(
         return Ok(vec![]);
     }
 
+    record_playback_loader_query();
     match RandomPlaylistRelationPlayableTrackView::query(
         RandomPlaylistRelationPlayableTrackViewParams {
             relation,
@@ -3488,6 +3547,7 @@ async fn load_record_playable_track_rows(
         return Ok(vec![]);
     }
 
+    record_playback_loader_query();
     match PlaylistRecordPlayableTrackView::query(PlaylistRecordPlayableTrackViewParams {
         music_records,
         liked_only,
@@ -3510,6 +3570,7 @@ async fn load_music_source_collections_for_playback<'a>(
         return Ok(HashMap::new());
     }
 
+    record_playback_loader_query();
     let rows =
         match PlaylistMusicSourceCollectionView::query(PlaylistMusicSourceCollectionViewParams {
             music_records: records,
@@ -3544,45 +3605,26 @@ async fn load_music_source_collections_for_playback<'a>(
     Ok(by_music)
 }
 
+fn first_group_from_current_groups(
+    current_groups: &[PlaylistPlaybackCurrentGroupRef],
+) -> Option<Group> {
+    current_groups.iter().find_map(|group_ref| {
+        group_ref
+            .parent_collections
+            .first()
+            .map(|parent| group_ref.group(parent.owner.clone()))
+    })
+}
+
 async fn load_music_groups_for_playback<'a>(
     music_records: impl IntoIterator<Item = &'a RecordId>,
 ) -> Result<HashMap<RecordId, Group>> {
-    let records = unique_record_ids(music_records);
-    if records.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    let rows = match PlaylistMusicGroupView::query(PlaylistMusicGroupViewParams {
-        music_records: records,
-    })
-    .await
-    {
-        Ok(rows) => rows,
-        Err(error) => match classify_db_error(&error) {
-            DBError::MissingTable(_) => return Ok(HashMap::new()),
-            other => return Err(other.into()),
-        },
-    };
-
-    let mut groups = HashMap::new();
-    for row in rows {
-        let parent_collections = load_group_parent_collection_records(&row.group_record).await?;
-        let Some(parent_collection) = parent_collections.first() else {
-            continue;
-        };
-        let Some(owner) = load_collection_shell_row(parent_collection)
-            .await?
-            .map(CollectionShellRow::into_group_owner)
-        else {
-            continue;
-        };
-
-        groups.entry(row.music_record).or_insert_with(|| Group {
-            name: row.group_name,
-            url: row.group_url,
-            collection: owner,
-            folder: row.group_folder,
-        });
+    let groups_with_parents = load_music_groups_with_parents_for_playback(music_records).await?;
+    let mut groups = HashMap::with_capacity(groups_with_parents.len());
+    for (music_record, current_groups) in groups_with_parents {
+        if let Some(group) = first_group_from_current_groups(&current_groups) {
+            groups.insert(music_record, group);
+        }
     }
 
     Ok(groups)
@@ -3664,30 +3706,6 @@ fn random_index(len: usize) -> Option<usize> {
     Some(rand::rng().random_range(0..len))
 }
 
-async fn load_group_parent_collection_records(group_record: &RecordId) -> Result<Vec<RecordId>> {
-    let db = get_db()?;
-    let mut result = db
-        .query(
-            "SELECT VALUE in FROM include
-             WHERE out = $group AND record::tb(in) = $collection_table;",
-        )
-        .bind(("group", group_record.clone()))
-        .bind(("collection_table", Collection::table_name().to_string()))
-        .await?
-        .check()?;
-
-    let records: Vec<RecordId> = result.take(0)?;
-    let mut seen = HashSet::new();
-    let mut unique_records = Vec::new();
-    for record in records {
-        if seen.insert(record.clone()) {
-            unique_records.push(record);
-        }
-    }
-
-    Ok(unique_records)
-}
-
 fn append_playback_track_source(
     collection: &PlaylistPlaybackCollectionRef,
     music: Music,
@@ -3713,16 +3731,6 @@ fn append_playback_track_source_from_folder(
     });
 }
 
-fn project_playback_track_source_from_folder(
-    collection_folder: &str,
-    music: Music,
-) -> PlaylistPlaybackTrackSource {
-    PlaylistPlaybackTrackSource {
-        collection_folder: collection_folder.to_string(),
-        music,
-    }
-}
-
 async fn load_music_parent_collection_ids(record: &RecordId) -> Result<Vec<RecordId>> {
     load_relation_in_ids("includes", record, Collection::table_name()).await
 }
@@ -3744,6 +3752,7 @@ async fn is_music_record_excluded_for_playback(record: &RecordId, out_table: &st
 }
 
 async fn is_music_canonical_id_excluded(canonical_music_id: &str) -> Result<bool> {
+    record_playback_loader_query();
     let record = RecordId::new(
         StoredExclude::table_name(),
         exclude_canonical_record_id(canonical_music_id).to_string(),
@@ -4757,18 +4766,6 @@ struct CollectionShellRow {
     folder: String,
     last_updated: String,
     enable_updates: Option<bool>,
-}
-
-impl CollectionShellRow {
-    fn into_group_owner(self) -> CollectionGroupOwner {
-        CollectionGroupOwner {
-            name: self.name,
-            url: self.url,
-            folder: self.folder,
-            last_updated: self.last_updated,
-            enable_updates: self.enable_updates,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, SurrealValue)]
