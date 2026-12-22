@@ -1945,3 +1945,311 @@ export function resolveWaveformPeakFromTileCache(args: {
 
   return found ? { max, min } : null;
 }
+
+const WAVEFORM_SLIDER_DEFAULT_FINE_STEP_SECONDS = 0.5;
+const WAVEFORM_SLIDER_DEFAULT_COARSE_STEP_SECONDS = 5;
+const WAVEFORM_KEYBOARD_ZOOM_DELTA = 180;
+const WAVEFORM_KEYBOARD_PAN_MIN_PX = 48;
+const WAVEFORM_KEYBOARD_PAN_VIEWPORT_RATIO = 0.25;
+
+export type WaveformViewportKeyboardAction =
+  | {
+      kind: "pan";
+      deltaX: number;
+    }
+  | {
+      anchorViewportX: number;
+      deltaY: number;
+      kind: "zoom";
+    }
+  | {
+      kind: "reset-zoom";
+    };
+
+export type WaveformViewportControlState = {
+  canPanLeft: boolean;
+  canPanRight: boolean;
+  canZoomIn: boolean;
+  canZoomOut: boolean;
+};
+
+function normalizeWaveformAriaSeconds(seconds: number) {
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return 0;
+  }
+
+  return Math.round(seconds * 1_000) / 1_000;
+}
+
+export function formatWaveformTimestampAriaText(seconds: number) {
+  const clamped = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+  const roundedTenths = Math.round(clamped * 10);
+  const totalWholeSeconds = Math.floor(roundedTenths / 10);
+  const tenths = roundedTenths % 10;
+
+  const hours = Math.floor(totalWholeSeconds / 3_600);
+  const minutes = Math.floor((totalWholeSeconds % 3_600) / 60);
+  const wholeSeconds = totalWholeSeconds % 60;
+  const secondsDisplay = tenths === 0 ? `${wholeSeconds}` : `${wholeSeconds}.${tenths}`;
+  const secondsUnit = wholeSeconds === 1 && tenths === 0 ? "second" : "seconds";
+
+  const parts: string[] = [];
+  if (hours > 0) {
+    parts.push(`${hours} ${hours === 1 ? "hour" : "hours"}`);
+  }
+  if (minutes > 0 || hours > 0) {
+    parts.push(`${minutes} ${minutes === 1 ? "minute" : "minutes"}`);
+  }
+  parts.push(`${secondsDisplay} ${secondsUnit}`);
+
+  return parts.join(" ");
+}
+
+export function resolveWaveformSliderKeyboardStep(args: {
+  coarseStepSeconds?: number;
+  currentSeconds: number;
+  fineStepSeconds?: number;
+  key: string;
+  maxSeconds: number;
+  minSeconds: number;
+  shiftKey?: boolean;
+}): number | null {
+  const minSeconds = normalizeWaveformAriaSeconds(args.minSeconds);
+  const maxSeconds = Math.max(minSeconds, normalizeWaveformAriaSeconds(args.maxSeconds));
+  const currentSeconds = clampNumber(
+    Number.isFinite(args.currentSeconds) ? args.currentSeconds : minSeconds,
+    minSeconds,
+    maxSeconds,
+  );
+  const fineStep =
+    typeof args.fineStepSeconds === "number" &&
+    Number.isFinite(args.fineStepSeconds) &&
+    args.fineStepSeconds > 0
+      ? args.fineStepSeconds
+      : WAVEFORM_SLIDER_DEFAULT_FINE_STEP_SECONDS;
+  const coarseStep =
+    typeof args.coarseStepSeconds === "number" &&
+    Number.isFinite(args.coarseStepSeconds) &&
+    args.coarseStepSeconds > 0
+      ? args.coarseStepSeconds
+      : WAVEFORM_SLIDER_DEFAULT_COARSE_STEP_SECONDS;
+  const arrowStep = args.shiftKey === true ? coarseStep : fineStep;
+
+  switch (args.key) {
+    case "ArrowLeft":
+    case "ArrowDown":
+      return normalizeWaveformAriaSeconds(
+        clampNumber(currentSeconds - arrowStep, minSeconds, maxSeconds),
+      );
+    case "ArrowRight":
+    case "ArrowUp":
+      return normalizeWaveformAriaSeconds(
+        clampNumber(currentSeconds + arrowStep, minSeconds, maxSeconds),
+      );
+    case "PageDown":
+      return normalizeWaveformAriaSeconds(
+        clampNumber(currentSeconds - coarseStep, minSeconds, maxSeconds),
+      );
+    case "PageUp":
+      return normalizeWaveformAriaSeconds(
+        clampNumber(currentSeconds + coarseStep, minSeconds, maxSeconds),
+      );
+    case "Home":
+      return minSeconds;
+    case "End":
+      return maxSeconds;
+    default:
+      return null;
+  }
+}
+
+export function resolveWaveformSelectionKeyboardEdit(args: {
+  coarseStepSeconds?: number;
+  durationMs: number;
+  edge: WaveformSelectionEdge;
+  fineStepSeconds?: number;
+  key: string;
+  selection: WaveformSelectionRange | null;
+  shiftKey?: boolean;
+}): WaveformSelectionDragResolution | null {
+  const durationSeconds = resolveWaveformDurationSeconds(args.durationMs);
+  if (durationSeconds <= 0) {
+    return null;
+  }
+
+  const rawStart = normalizeWaveformSelectionBoundary(args.selection?.start);
+  const rawEnd = normalizeWaveformSelectionBoundary(args.selection?.end);
+  if (rawStart === null || rawEnd === null || rawEnd <= rawStart) {
+    return null;
+  }
+
+  const rangeStart = clampNumber(Math.min(rawStart, rawEnd), 0, durationSeconds);
+  const rangeEnd = clampNumber(Math.max(rawStart, rawEnd), rangeStart, durationSeconds);
+  const nextValue = resolveWaveformSliderKeyboardStep({
+    coarseStepSeconds: args.coarseStepSeconds,
+    currentSeconds: args.edge === "start" ? rangeStart : rangeEnd,
+    fineStepSeconds: args.fineStepSeconds,
+    key: args.key,
+    maxSeconds: args.edge === "start" ? rangeEnd : durationSeconds,
+    minSeconds: args.edge === "start" ? 0 : rangeStart,
+    shiftKey: args.shiftKey,
+  });
+
+  if (nextValue === null) {
+    return null;
+  }
+
+  return args.edge === "start"
+    ? {
+        end: rangeEnd,
+        start: nextValue,
+      }
+    : {
+        end: nextValue,
+        start: rangeStart,
+      };
+}
+
+export function resolveWaveformPlayheadKeyboardSeek(args: {
+  coarseStepSeconds?: number;
+  currentSeconds: number;
+  fineStepSeconds?: number;
+  key: string;
+  selection: WaveformSelectionRange | null;
+  shiftKey?: boolean;
+}): WaveformPlayheadDragResolution | null {
+  const startSeconds = normalizeWaveformSelectionBoundary(args.selection?.start);
+  const endSeconds = normalizeWaveformSelectionBoundary(args.selection?.end);
+  if (startSeconds === null || endSeconds === null || endSeconds <= startSeconds) {
+    return null;
+  }
+
+  const nextSeconds = resolveWaveformSliderKeyboardStep({
+    coarseStepSeconds: args.coarseStepSeconds,
+    currentSeconds: args.currentSeconds,
+    fineStepSeconds: args.fineStepSeconds,
+    key: args.key,
+    maxSeconds: endSeconds,
+    minSeconds: startSeconds,
+    shiftKey: args.shiftKey,
+  });
+
+  if (nextSeconds === null) {
+    return null;
+  }
+
+  return {
+    endMs: Math.round(endSeconds * 1_000),
+    positionMs: Math.round(nextSeconds * 1_000),
+  };
+}
+
+export function resolveWaveformClickToSeek(args: {
+  hostRect: Pick<DOMRect, "left" | "width">;
+  pointerClientX: number;
+  selection: WaveformSelectionRange | null;
+  viewport: WaveformViewportModel;
+}): WaveformPlayheadDragResolution | null {
+  const startSeconds = normalizeWaveformSelectionBoundary(args.selection?.start);
+  const endSeconds = normalizeWaveformSelectionBoundary(args.selection?.end);
+  if (startSeconds === null || endSeconds === null || endSeconds <= startSeconds) {
+    return null;
+  }
+
+  const hostWidth = Math.max(0, args.hostRect.width);
+  if (hostWidth <= 0) {
+    return null;
+  }
+
+  const viewportX = args.pointerClientX - args.hostRect.left;
+  if (viewportX < 0 || viewportX > hostWidth) {
+    return null;
+  }
+
+  const clickedSeconds = resolveWaveformViewportAudioSeconds({
+    pixelsPerSecond: args.viewport.pixelsPerSecond,
+    scrollLeft: args.viewport.scrollLeft,
+    viewportX,
+  });
+  if (clickedSeconds < startSeconds || clickedSeconds > endSeconds) {
+    return null;
+  }
+
+  return {
+    endMs: Math.round(endSeconds * 1_000),
+    positionMs: Math.round(clickedSeconds * 1_000),
+  };
+}
+
+export function resolveWaveformViewportPanStepPx(viewportWidth: number) {
+  return Math.max(
+    WAVEFORM_KEYBOARD_PAN_MIN_PX,
+    Math.round(Math.max(1, viewportWidth) * WAVEFORM_KEYBOARD_PAN_VIEWPORT_RATIO),
+  );
+}
+
+export function resolveWaveformViewportKeyboardCommand(args: {
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  key: string;
+  metaKey?: boolean;
+  viewport: WaveformViewportModel;
+}): WaveformViewportKeyboardAction | null {
+  if (args.altKey === true || args.ctrlKey === true || args.metaKey === true) {
+    return null;
+  }
+
+  const anchorViewportX = Math.max(1, args.viewport.viewportWidth) / 2;
+  const panStepPx = resolveWaveformViewportPanStepPx(args.viewport.viewportWidth);
+
+  switch (args.key) {
+    case "+":
+    case "=":
+      return {
+        anchorViewportX,
+        deltaY: -WAVEFORM_KEYBOARD_ZOOM_DELTA,
+        kind: "zoom",
+      };
+    case "-":
+    case "_":
+      return {
+        anchorViewportX,
+        deltaY: WAVEFORM_KEYBOARD_ZOOM_DELTA,
+        kind: "zoom",
+      };
+    case "0":
+      return {
+        kind: "reset-zoom",
+      };
+    case "[":
+      return {
+        deltaX: -panStepPx,
+        kind: "pan",
+      };
+    case "]":
+      return {
+        deltaX: panStepPx,
+        kind: "pan",
+      };
+    default:
+      return null;
+  }
+}
+
+export function resolveWaveformViewportControlState(
+  viewport: WaveformViewportModel,
+): WaveformViewportControlState {
+  const maxScrollLeft = Math.max(0, viewport.contentWidth - viewport.viewportWidth);
+  const minimumPixelsPerSecond = resolveWaveformMinimumPixelsPerSecond({
+    durationMs: viewport.durationMs,
+    viewportWidth: viewport.viewportWidth,
+  });
+  const maximumPixelsPerSecond = Math.max(minimumPixelsPerSecond, viewport.maximumPixelsPerSecond);
+
+  return {
+    canPanLeft: viewport.scrollLeft > 0.5,
+    canPanRight: maxScrollLeft - viewport.scrollLeft > 0.5,
+    canZoomIn: maximumPixelsPerSecond - viewport.pixelsPerSecond > 0.01,
+    canZoomOut: viewport.pixelsPerSecond - minimumPixelsPerSecond > 0.01,
+  };
+}
