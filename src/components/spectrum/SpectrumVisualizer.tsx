@@ -6,15 +6,20 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type MutableRefObject,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
+import { ChevronLeft, ChevronRight, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
 import { motion } from "motion/react";
 import { cn, os } from "@/lib/utils";
 import { crab, type HardwareHorizontalWheelEvent, type PlaybackStatusPayload } from "@/src/cmd";
 import { usePrefersDarkColorScheme } from "../colorScheme";
 import { useMotionPreference } from "../motionPreference";
+import { GlassSurface } from "../glass/GlassSurface";
+import { WAVEFORM_FOCUS_RING_CLASS_NAME, WaveformSliderHandle } from "./WaveformSliderHandle";
 import {
   createPlaceholderWaveformSummary,
   createWaveformRenderDataStore,
@@ -28,17 +33,21 @@ import {
   resolvePlaybackSnapshotPausedAtNow,
   resolvePlaybackSnapshotDurationMs,
   resolveTrackWaveformInitialStatus,
+  resolveWaveformClickToSeek,
   resolveWaveformDataPlanScopedRequests,
   resolveWaveformHardwareHorizontalWheelDelta,
   resolveWaveformInitialViewportFrame,
   resolveWaveformMagnificationDeltaY,
   resolveWaveformPeakFromTileCache,
   resolveWaveformPlayheadCssVariables,
+  resolveWaveformPlayheadKeyboardSeek,
   resolveWaveformPointerAnchorViewportX,
   resolveWaveformMaximumRenderPixelsPerSecond,
   resolveWaveformPresentationSelection,
+  resolveWaveformSelectionDrag,
   resolveWaveformSelectionDragPreview,
   resolveWaveformSelectionGeometry,
+  resolveWaveformSelectionKeyboardEdit,
   resolveWaveformSelectionMarkerLayout,
   resolveWaveformPlayheadDragPreview,
   resolveWaveformSessionFrame,
@@ -47,6 +56,9 @@ import {
   resolveWaveformTileRequestStartPolicy,
   resolveWaveformTransaction,
   resolveWaveformViewportAudioSeconds,
+  resolveWaveformViewportControlState,
+  resolveWaveformViewportKeyboardCommand,
+  resolveWaveformViewportPanStepPx,
   resolveWaveformViewportTransition,
   resolveWaveformWheelOperation,
   shouldAcceptWaveformHardwareHorizontalWheel,
@@ -58,6 +70,7 @@ import {
   type WaveformDataPlan,
   type WaveformDataPlanMode,
   type WaveformPlayheadDragInput,
+  type WaveformPlayheadDragResolution,
   type WaveformRenderDataStore,
   type WaveformSelectionDragInput,
   type WaveformSelectionDragResolution,
@@ -65,12 +78,14 @@ import {
   type WaveformSelectionRange,
   type WaveformSessionViewportState,
   type WaveformStatus,
+  type WaveformViewportKeyboardAction,
   type WaveformViewportModel,
   type WaveformZoomOwnership,
 } from "./SpectrumVisualizer.model";
 
 export {
   createWaveformRenderDataStore,
+  formatWaveformTimestampAriaText,
   normalizeWaveformPathKey,
   projectWaveformTrackIdentity,
   arePlaybackSnapshotsSamePlaybackSegment,
@@ -83,6 +98,7 @@ export {
   resolvePlaybackSnapshotDurationMs,
   resolveQuantizedWaveformDisplayPeak,
   resolveTrackWaveformInitialStatus,
+  resolveWaveformClickToSeek,
   resolveWaveformContentWidth,
   resolveWaveformDataPlan,
   resolveWaveformDataPlanScopedRequests,
@@ -103,6 +119,7 @@ export {
   resolveWaveformPlayheadCssVariables,
   resolveWaveformPlayheadDrag,
   resolveWaveformPlayheadDragPreview,
+  resolveWaveformPlayheadKeyboardSeek,
   resolveWaveformPresentationSelection,
   resolveWaveformPointerAnchorViewportX,
   resolveWaveformRenderPixelsPerSecond,
@@ -110,10 +127,12 @@ export {
   resolveWaveformSelectionDrag,
   resolveWaveformSelectionDragPreview,
   resolveWaveformSelectionGeometry,
+  resolveWaveformSelectionKeyboardEdit,
   resolveWaveformSelectionMarkerLayout,
   resolveWaveformSessionFrame,
   resolveWaveformSessionViewportFrame,
   resolveWaveformSelectionStartScrollLeft,
+  resolveWaveformSliderKeyboardStep,
   resolveWaveformTileAvailabilityPresentationPlan,
   resolveWaveformTileLoadResultPolicy,
   resolveWaveformTilePeakAtSeconds,
@@ -121,7 +140,10 @@ export {
   resolveWaveformTileRequestStartPolicy,
   resolveWaveformTransaction,
   resolveWaveformViewportAudioSeconds,
+  resolveWaveformViewportControlState,
+  resolveWaveformViewportKeyboardCommand,
   resolveWaveformViewportModel,
+  resolveWaveformViewportPanStepPx,
   resolveWaveformWheelAxisDeltas,
   resolveWaveformWheelDeltas,
   resolveWaveformWheelIntent,
@@ -137,6 +159,8 @@ export type {
   WaveformSelectionDragResolution,
   WaveformSelectionGeometry,
   WaveformSelectionRange,
+  WaveformViewportControlState,
+  WaveformViewportKeyboardAction,
 } from "./SpectrumVisualizer.model";
 
 const WAVEFORM_TILE_CACHE_LIMIT = 256;
@@ -1370,8 +1394,48 @@ function usePlaybackController(args: {
       localPlaybackSnapshotRef.current = null;
       commitPlaybackStatus(status);
       latestArgsRef.current.onPlaybackStatusChange?.(status);
+      return resolution.positionMs / 1_000;
     },
     [commitPlaybackStatus, syncPlayhead],
+  );
+
+  const readCurrentPositionSeconds = useCallback(() => {
+    const latest = latestArgsRef.current;
+    const snapshot = snapshotRef.current;
+    if (!snapshot) {
+      return null;
+    }
+
+    const ownerWindow = latest.hostRef.current?.ownerDocument.defaultView ?? null;
+    const positionMs = resolvePlaybackPositionMs({
+      durationMs: resolvePlaybackSnapshotDurationMs({
+        fallbackDurationMs: latest.summaryDurationMs,
+        snapshot,
+      }),
+      nowMs: readPerformanceNow(ownerWindow),
+      snapshot,
+    });
+    if (positionMs === null) {
+      return null;
+    }
+
+    const playbackStartMs = snapshot.playback_start_ms ?? 0;
+    return (playbackStartMs + positionMs) / 1_000;
+  }, []);
+
+  const seekToResolution = useCallback(
+    async (resolution: WaveformPlayheadDragResolution) => {
+      const status = await latestArgsRef.current.playbackPort.seekPlayback(
+        resolution.positionMs,
+        resolution.endMs,
+      );
+      dragPreviewInputRef.current = null;
+      localPlaybackSnapshotRef.current = null;
+      commitPlaybackStatus(status);
+      latestArgsRef.current.onPlaybackStatusChange?.(status);
+      return resolution.positionMs / 1_000;
+    },
+    [commitPlaybackStatus],
   );
 
   return {
@@ -1381,6 +1445,8 @@ function usePlaybackController(args: {
     commitImmediatePause,
     commitPlaybackStatus,
     previewDrag,
+    readCurrentPositionSeconds,
+    seekToResolution,
   };
 }
 
@@ -1765,6 +1831,9 @@ function TrackSpectrumSession(props: TrackSpectrumProps) {
     selectionRef.current = props.selection ?? null;
   }, [props.selection]);
 
+  const [armedSelectionEdge, setArmedSelectionEdge] = useState<WaveformSelectionEdge | null>(null);
+  const [playheadAnnouncedSeconds, setPlayheadAnnouncedSeconds] = useState<number | null>(null);
+
   const commitSelection = useCallback(
     (selection: WaveformSelectionDragResolution) => {
       selectionRef.current = selection;
@@ -1776,11 +1845,120 @@ function TrackSpectrumSession(props: TrackSpectrumProps) {
     [playback.commitPlaybackStatus, props.playheadEnabled],
   );
 
+  const applyViewportKeyboardAction = useCallback(
+    (action: WaveformViewportKeyboardAction) => {
+      if (action.kind === "reset-zoom") {
+        setSessionViewport((current) => {
+          const frame = resolveWaveformInitialViewportFrame({
+            durationMs: current.viewport.durationMs,
+            maximumPixelsPerSecond: current.viewport.maximumPixelsPerSecond,
+            selection: selectionRef.current,
+            viewportWidth: current.viewport.viewportWidth,
+          });
+          return {
+            ...current,
+            userOwned: true,
+            viewport: frame.viewport,
+            zoomOwnership: frame.zoomOwnership,
+          };
+        });
+        return;
+      }
+
+      updateViewportWithOwnership({
+        resolve: (current) =>
+          resolveWaveformViewportTransition({
+            command: action,
+            current,
+          }).viewport,
+        zoomOwnership: action.kind === "zoom" ? "explicit" : undefined,
+      });
+    },
+    [updateViewportWithOwnership],
+  );
+
+  const handleHostKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (event.key === "Escape" && armedSelectionEdge !== null) {
+        event.preventDefault();
+        setArmedSelectionEdge(null);
+        return;
+      }
+
+      const action = resolveWaveformViewportKeyboardCommand({
+        altKey: event.altKey,
+        ctrlKey: event.ctrlKey,
+        key: event.key,
+        metaKey: event.metaKey,
+        viewport,
+      });
+      if (!action) {
+        return;
+      }
+
+      event.preventDefault();
+      applyViewportKeyboardAction(action);
+    },
+    [applyViewportKeyboardAction, armedSelectionEdge, viewport],
+  );
+
   const isLoading = sessionFrame.isLoading;
+
+  const handleHostClick = useCallback(
+    (event: ReactMouseEvent<HTMLDivElement>) => {
+      if (isLoading) {
+        return;
+      }
+
+      if (event.target instanceof Element && event.target.closest("button")) {
+        return;
+      }
+
+      const host = hostRef.current;
+      if (!host) {
+        return;
+      }
+
+      const hostRect = host.getBoundingClientRect();
+      if (armedSelectionEdge !== null) {
+        const nextSelection = resolveWaveformSelectionDrag({
+          edge: armedSelectionEdge,
+          hostRect,
+          pointerClientX: event.clientX,
+          selection: selectionRef.current,
+          viewport,
+        });
+        setArmedSelectionEdge(null);
+        commitSelection(nextSelection);
+        return;
+      }
+
+      if (!playheadEnabled) {
+        return;
+      }
+
+      const resolution = resolveWaveformClickToSeek({
+        hostRect,
+        pointerClientX: event.clientX,
+        selection: selectionRef.current,
+        viewport,
+      });
+      if (!resolution) {
+        return;
+      }
+
+      setPlayheadAnnouncedSeconds(resolution.positionMs / 1_000);
+      void playback.seekToResolution(resolution).catch((error) => {
+        console.error("Failed to commit waveform click-to-seek", error);
+      });
+    },
+    [armedSelectionEdge, commitSelection, isLoading, playback, playheadEnabled, viewport],
+  );
 
   return (
     <motion.div
       ref={hostRef}
+      role="region"
       aria-label="Current track waveform"
       data-waveform-status={waveformState.status}
       className={cn(
@@ -1800,6 +1978,8 @@ function TrackSpectrumSession(props: TrackSpectrumProps) {
           "--waveform-playhead-x": "-9999px",
         } as CSSProperties
       }
+      onClick={handleHostClick}
+      onKeyDown={handleHostKeyDown}
     >
       <canvas
         ref={canvasRef}
@@ -1814,7 +1994,9 @@ function TrackSpectrumSession(props: TrackSpectrumProps) {
         />
       ) : null}
       <WaveformSelectionOverlay
+        armedEdge={armedSelectionEdge}
         committedSelection={props.selection ?? null}
+        onArmedEdgeChange={setArmedSelectionEdge}
         onCommit={commitSelection}
         isDraggingRef={isDraggingSelectionRef}
         selectionRef={selectionRef}
@@ -1823,18 +2005,28 @@ function TrackSpectrumSession(props: TrackSpectrumProps) {
       />
       {sessionFrame.playheadVisible ? (
         <WaveformPlayheadOverlay
+          announcedSeconds={playheadAnnouncedSeconds}
+          committedSelection={props.selection ?? null}
+          onAnnouncedSecondsChange={setPlayheadAnnouncedSeconds}
           playback={playback}
           selectionRef={selectionRef}
           viewport={viewport}
         />
       ) : null}
+      {!isLoading ? (
+        <WaveformViewportControls viewport={viewport} onAction={applyViewportKeyboardAction} />
+      ) : null}
     </motion.div>
   );
 }
 
+const WAVEFORM_DRAG_THRESHOLD_PX = 4;
+
 function WaveformSelectionOverlay(args: {
+  armedEdge: WaveformSelectionEdge | null;
   committedSelection: WaveformSelectionRange | null;
   isDraggingRef: MutableRefObject<boolean>;
+  onArmedEdgeChange: (edge: WaveformSelectionEdge | null) => void;
   onCommit: (selection: WaveformSelectionDragResolution) => void;
   selectionRef: MutableRefObject<WaveformSelectionRange | null>;
   viewport: WaveformViewportModel;
@@ -1842,6 +2034,8 @@ function WaveformSelectionOverlay(args: {
 }) {
   const [dragInput, setDragInput] = useState<WaveformSelectionDragInput | null>(null);
   const dragInputRef = useRef<WaveformSelectionDragInput | null>(null);
+  const pointerDownClientXRef = useRef<number | null>(null);
+  const didDragMoveRef = useRef(false);
   const preview = resolveWaveformSelectionDragPreview({
     input: dragInput,
     viewport: args.viewport,
@@ -1856,29 +2050,37 @@ function WaveformSelectionOverlay(args: {
     selection: activeSelection,
     viewport: args.viewport,
   });
+  const durationSeconds = Math.max(0, args.viewport.durationMs / 1_000);
+  const startSeconds =
+    typeof activeSelection?.start === "number" && Number.isFinite(activeSelection.start)
+      ? Math.min(durationSeconds, Math.max(0, activeSelection.start))
+      : 0;
+  const endSeconds =
+    typeof activeSelection?.end === "number" && Number.isFinite(activeSelection.end)
+      ? Math.min(durationSeconds, Math.max(startSeconds, activeSelection.end))
+      : durationSeconds;
+  const interactive = args.visible && geometry.isComplete;
 
   const beginDrag = useCallback(
     (edge: WaveformSelectionEdge, event: ReactPointerEvent<HTMLButtonElement>) => {
       event.preventDefault();
+      event.currentTarget.focus();
       event.currentTarget.setPointerCapture(event.pointerId);
-      args.isDraggingRef.current = true;
+      pointerDownClientXRef.current = event.clientX;
+      didDragMoveRef.current = false;
+      args.isDraggingRef.current = false;
+      dragInputRef.current = null;
+      setDragInput(null);
       const hostRect = event.currentTarget.parentElement?.getBoundingClientRect();
       if (!hostRect) {
         return;
       }
-      const input: WaveformSelectionDragInput = {
+      dragInputRef.current = {
         edge,
         hostRect,
         pointerClientX: event.clientX,
         selection: args.selectionRef.current,
       };
-      const next = resolveWaveformSelectionDragPreview({
-        input,
-        viewport: args.viewport,
-      });
-      args.selectionRef.current = next;
-      dragInputRef.current = input;
-      setDragInput(input);
     },
     [args],
   );
@@ -1888,6 +2090,19 @@ function WaveformSelectionOverlay(args: {
       if (!event.currentTarget.hasPointerCapture(event.pointerId)) {
         return;
       }
+      const downX = pointerDownClientXRef.current;
+      if (
+        !didDragMoveRef.current &&
+        downX !== null &&
+        Math.abs(event.clientX - downX) < WAVEFORM_DRAG_THRESHOLD_PX
+      ) {
+        return;
+      }
+
+      didDragMoveRef.current = true;
+      args.isDraggingRef.current = true;
+      args.onArmedEdgeChange(null);
+
       const hostRect = event.currentTarget.parentElement?.getBoundingClientRect();
       if (!hostRect) {
         return;
@@ -1911,11 +2126,22 @@ function WaveformSelectionOverlay(args: {
   );
 
   const commitDrag = useCallback(
-    (event: ReactPointerEvent<HTMLButtonElement>) => {
+    (edge: WaveformSelectionEdge, event: ReactPointerEvent<HTMLButtonElement>) => {
       if (event.currentTarget.hasPointerCapture(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId);
       }
+      const didDrag = didDragMoveRef.current;
+      pointerDownClientXRef.current = null;
+      didDragMoveRef.current = false;
       args.isDraggingRef.current = false;
+
+      if (!didDrag) {
+        dragInputRef.current = null;
+        setDragInput(null);
+        args.onArmedEdgeChange(args.armedEdge === edge ? null : edge);
+        return;
+      }
+
       const committed =
         resolveWaveformSelectionDragPreview({
           input: dragInputRef.current,
@@ -1928,7 +2154,7 @@ function WaveformSelectionOverlay(args: {
         args.onCommit(committed);
       }
     },
-    [args, dragInput],
+    [args],
   );
 
   const cancelDrag = useCallback(
@@ -1936,9 +2162,38 @@ function WaveformSelectionOverlay(args: {
       if (event.currentTarget.hasPointerCapture(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId);
       }
+      pointerDownClientXRef.current = null;
+      didDragMoveRef.current = false;
       args.isDraggingRef.current = false;
       dragInputRef.current = null;
       setDragInput(null);
+    },
+    [args],
+  );
+
+  const handleKeyDown = useCallback(
+    (edge: WaveformSelectionEdge, event: ReactKeyboardEvent<HTMLButtonElement>) => {
+      if (event.key === "Escape" && args.armedEdge !== null) {
+        event.preventDefault();
+        args.onArmedEdgeChange(null);
+        return;
+      }
+
+      const next = resolveWaveformSelectionKeyboardEdit({
+        durationMs: args.viewport.durationMs,
+        edge,
+        key: event.key,
+        selection: args.selectionRef.current ?? args.committedSelection,
+        shiftKey: event.shiftKey,
+      });
+      if (!next) {
+        return;
+      }
+
+      event.preventDefault();
+      args.onArmedEdgeChange(null);
+      args.selectionRef.current = next;
+      args.onCommit(next);
     },
     [args],
   );
@@ -1947,7 +2202,7 @@ function WaveformSelectionOverlay(args: {
     <div
       className="pointer-events-none absolute inset-0 z-[3]"
       style={{
-        opacity: args.visible && geometry.isComplete ? 1 : 0,
+        opacity: interactive ? 1 : 0,
       }}
     >
       <div
@@ -1961,16 +2216,28 @@ function WaveformSelectionOverlay(args: {
         style={{ left: Math.max(0, geometry.endX) }}
       />
       <WaveformSelectionHandle
+        armed={args.armedEdge === "start"}
+        disabled={!interactive}
         edge="start"
+        maxSeconds={endSeconds}
+        minSeconds={0}
+        valueSeconds={startSeconds}
         x={geometry.startX}
+        onKeyDown={handleKeyDown}
         onPointerCancel={cancelDrag}
         onPointerDown={beginDrag}
         onPointerMove={continueDrag}
         onPointerUp={commitDrag}
       />
       <WaveformSelectionHandle
+        armed={args.armedEdge === "end"}
+        disabled={!interactive}
         edge="end"
+        maxSeconds={durationSeconds}
+        minSeconds={startSeconds}
+        valueSeconds={endSeconds}
         x={geometry.endX}
+        onKeyDown={handleKeyDown}
         onPointerCancel={cancelDrag}
         onPointerDown={beginDrag}
         onPointerMove={continueDrag}
@@ -1981,12 +2248,18 @@ function WaveformSelectionOverlay(args: {
 }
 
 function WaveformSelectionHandle(args: {
+  armed: boolean;
+  disabled: boolean;
   edge: WaveformSelectionEdge;
+  maxSeconds: number;
+  minSeconds: number;
+  valueSeconds: number;
   x: number;
+  onKeyDown: (edge: WaveformSelectionEdge, event: ReactKeyboardEvent<HTMLButtonElement>) => void;
   onPointerCancel: (event: ReactPointerEvent<HTMLButtonElement>) => void;
   onPointerDown: (edge: WaveformSelectionEdge, event: ReactPointerEvent<HTMLButtonElement>) => void;
   onPointerMove: (edge: WaveformSelectionEdge, event: ReactPointerEvent<HTMLButtonElement>) => void;
-  onPointerUp: (event: ReactPointerEvent<HTMLButtonElement>) => void;
+  onPointerUp: (edge: WaveformSelectionEdge, event: ReactPointerEvent<HTMLButtonElement>) => void;
 }) {
   const devicePixelRatio = typeof window === "undefined" ? 1 : window.devicePixelRatio;
   const marker = resolveWaveformSelectionMarkerLayout({
@@ -1998,32 +2271,53 @@ function WaveformSelectionHandle(args: {
     <>
       <span
         aria-hidden
-        className="pointer-events-none absolute inset-y-0 block bg-[#d4d4d4] dark:bg-[#373737]"
+        className="pointer-events-none absolute inset-y-0 block bg-[#737373] dark:bg-[#8a8a8a]"
         style={{
           left: marker.visualLineLeftX,
           width: marker.visualLineWidth,
         }}
       />
-      <button
-        type="button"
-        aria-label={args.edge === "start" ? "Adjust start" : "Adjust end"}
-        className="focus-ring-inset pointer-events-auto absolute inset-y-0 w-5 cursor-ew-resize touch-none rounded-sm bg-transparent p-0"
+      <WaveformSliderHandle
+        ariaLabel={args.edge === "start" ? "Adjust start" : "Adjust end"}
+        armed={args.armed}
+        className="pointer-events-auto absolute inset-y-1 w-6"
+        dataHandle={args.edge}
+        disabled={args.disabled}
+        maxSeconds={args.maxSeconds}
+        minSeconds={args.minSeconds}
         style={{ left: marker.handleCenterX, transform: "translateX(-50%)" }}
+        tabIndex={args.disabled ? -1 : 0}
+        valueSeconds={args.valueSeconds}
+        onKeyDown={(event) => args.onKeyDown(args.edge, event)}
         onPointerCancel={args.onPointerCancel}
         onPointerDown={(event) => args.onPointerDown(args.edge, event)}
         onPointerMove={(event) => args.onPointerMove(args.edge, event)}
-        onPointerUp={args.onPointerUp}
+        onPointerUp={(event) => args.onPointerUp(args.edge, event)}
       />
     </>
   );
 }
 
 function WaveformPlayheadOverlay(args: {
+  announcedSeconds: number | null;
+  committedSelection: WaveformSelectionRange | null;
+  onAnnouncedSecondsChange: (seconds: number | null) => void;
   playback: ReturnType<typeof usePlaybackController>;
   selectionRef: MutableRefObject<WaveformSelectionRange | null>;
   viewport: WaveformViewportModel;
 }) {
   const dragInputRef = useRef<WaveformPlayheadDragInput | null>(null);
+  const startSeconds =
+    typeof args.committedSelection?.start === "number" &&
+    Number.isFinite(args.committedSelection.start)
+      ? Math.max(0, args.committedSelection.start)
+      : 0;
+  const endSeconds =
+    typeof args.committedSelection?.end === "number" && Number.isFinite(args.committedSelection.end)
+      ? Math.max(startSeconds, args.committedSelection.end)
+      : Math.max(startSeconds, args.viewport.durationMs / 1_000);
+  const hasCompleteSelection = endSeconds > startSeconds;
+  const valueSeconds = clampNumber(args.announcedSeconds ?? startSeconds, startSeconds, endSeconds);
 
   const resolveDragInput = useCallback(
     (event: ReactPointerEvent<HTMLButtonElement>) => {
@@ -2047,6 +2341,41 @@ function WaveformPlayheadOverlay(args: {
     [args.selectionRef, args.viewport],
   );
 
+  const handleFocus = useCallback(() => {
+    const liveSeconds = args.playback.readCurrentPositionSeconds();
+    if (liveSeconds !== null) {
+      args.onAnnouncedSecondsChange(clampNumber(liveSeconds, startSeconds, endSeconds));
+      return;
+    }
+
+    if (args.announcedSeconds === null) {
+      args.onAnnouncedSecondsChange(startSeconds);
+    }
+  }, [args, endSeconds, startSeconds]);
+
+  const handleKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+      const currentSeconds =
+        args.playback.readCurrentPositionSeconds() ?? args.announcedSeconds ?? startSeconds;
+      const resolution = resolveWaveformPlayheadKeyboardSeek({
+        currentSeconds,
+        key: event.key,
+        selection: args.selectionRef.current ?? args.committedSelection,
+        shiftKey: event.shiftKey,
+      });
+      if (!resolution) {
+        return;
+      }
+
+      event.preventDefault();
+      args.onAnnouncedSecondsChange(resolution.positionMs / 1_000);
+      void args.playback.seekToResolution(resolution).catch((error) => {
+        console.error("Failed to commit waveform keyboard playback seek", error);
+      });
+    },
+    [args, startSeconds],
+  );
+
   return (
     <>
       <div
@@ -2057,14 +2386,21 @@ function WaveformPlayheadOverlay(args: {
           transform: "translate3d(calc(var(--waveform-playhead-x, -9999px) - 1px), 0, 0)",
         }}
       />
-      <button
-        type="button"
-        aria-label="Adjust playback position"
-        className="focus-ring-inset absolute inset-y-0 left-0 z-[5] w-7 -translate-x-1/2 cursor-ew-resize touch-none rounded-sm border-0 bg-transparent p-0"
+      <WaveformSliderHandle
+        ariaLabel="Adjust playback position"
+        className="absolute inset-y-1 left-0 z-[5] w-7 -translate-x-1/2"
+        dataHandle="playhead"
+        disabled={!hasCompleteSelection}
+        maxSeconds={endSeconds}
+        minSeconds={startSeconds}
         style={{
           opacity: "var(--waveform-playhead-opacity, 0)",
           transform: "translate3d(var(--waveform-playhead-x, -9999px), 0, 0)",
         }}
+        tabIndex={hasCompleteSelection ? 0 : -1}
+        valueSeconds={valueSeconds}
+        onFocus={handleFocus}
+        onKeyDown={handleKeyDown}
         onPointerCancel={(event) => {
           if (event.currentTarget.hasPointerCapture(event.pointerId)) {
             event.currentTarget.releasePointerCapture(event.pointerId);
@@ -2078,6 +2414,7 @@ function WaveformPlayheadOverlay(args: {
             return;
           }
           event.preventDefault();
+          event.currentTarget.focus();
           event.currentTarget.setPointerCapture(event.pointerId);
           dragInputRef.current = input;
           args.playback.previewDrag(input);
@@ -2104,13 +2441,97 @@ function WaveformPlayheadOverlay(args: {
             args.playback.cancelDrag();
             return;
           }
-          void args.playback.commitDrag(input).catch((error) => {
-            console.error("Failed to commit waveform playback seek", error);
-            args.playback.cancelDrag();
-          });
+          void args.playback
+            .commitDrag(input)
+            .then((committedSeconds) => {
+              if (typeof committedSeconds === "number") {
+                args.onAnnouncedSecondsChange(committedSeconds);
+              }
+            })
+            .catch((error) => {
+              console.error("Failed to commit waveform playback seek", error);
+              args.playback.cancelDrag();
+            });
         }}
       />
     </>
+  );
+}
+
+const WAVEFORM_TOOLBAR_BUTTON_CLASS_NAME = cn(
+  "group relative isolate inline-flex size-7 items-center justify-center rounded-[20px] p-1",
+  "text-[#737373] transition duration-200 [corner-shape:squircle_squircle_squircle_squircle]",
+  "hover:text-[#262626] dark:text-[#8a8a8a] dark:hover:text-[#d4d4d4]",
+  "cursor-pointer disabled:cursor-not-allowed disabled:opacity-40",
+  WAVEFORM_FOCUS_RING_CLASS_NAME,
+);
+
+function WaveformViewportControls(args: {
+  onAction: (action: WaveformViewportKeyboardAction) => void;
+  viewport: WaveformViewportModel;
+}) {
+  const controlState = resolveWaveformViewportControlState(args.viewport);
+  const anchorViewportX = Math.max(1, args.viewport.viewportWidth) / 2;
+  const panStepPx = resolveWaveformViewportPanStepPx(args.viewport.viewportWidth);
+
+  return (
+    <div
+      role="toolbar"
+      aria-label="Waveform viewport controls"
+      className="absolute right-2 bottom-2 z-[6] flex items-center gap-1"
+      onClick={(event) => event.stopPropagation()}
+      onPointerDown={(event) => event.stopPropagation()}
+    >
+      <button
+        type="button"
+        aria-label="Pan waveform left"
+        className={WAVEFORM_TOOLBAR_BUTTON_CLASS_NAME}
+        disabled={!controlState.canPanLeft}
+        onClick={() => args.onAction({ deltaX: -panStepPx, kind: "pan" })}
+      >
+        <GlassSurface variant="button" className="inset-0 z-0" />
+        <ChevronLeft aria-hidden className="relative z-10 size-3.5" />
+      </button>
+      <button
+        type="button"
+        aria-label="Pan waveform right"
+        className={WAVEFORM_TOOLBAR_BUTTON_CLASS_NAME}
+        disabled={!controlState.canPanRight}
+        onClick={() => args.onAction({ deltaX: panStepPx, kind: "pan" })}
+      >
+        <GlassSurface variant="button" className="inset-0 z-0" />
+        <ChevronRight aria-hidden className="relative z-10 size-3.5" />
+      </button>
+      <button
+        type="button"
+        aria-label="Zoom out waveform"
+        className={WAVEFORM_TOOLBAR_BUTTON_CLASS_NAME}
+        disabled={!controlState.canZoomOut}
+        onClick={() => args.onAction({ anchorViewportX, deltaY: 180, kind: "zoom" })}
+      >
+        <GlassSurface variant="button" className="inset-0 z-0" />
+        <ZoomOut aria-hidden className="relative z-10 size-3.5" />
+      </button>
+      <button
+        type="button"
+        aria-label="Zoom in waveform"
+        className={WAVEFORM_TOOLBAR_BUTTON_CLASS_NAME}
+        disabled={!controlState.canZoomIn}
+        onClick={() => args.onAction({ anchorViewportX, deltaY: -180, kind: "zoom" })}
+      >
+        <GlassSurface variant="button" className="inset-0 z-0" />
+        <ZoomIn aria-hidden className="relative z-10 size-3.5" />
+      </button>
+      <button
+        type="button"
+        aria-label="Reset waveform zoom"
+        className={WAVEFORM_TOOLBAR_BUTTON_CLASS_NAME}
+        onClick={() => args.onAction({ kind: "reset-zoom" })}
+      >
+        <GlassSurface variant="button" className="inset-0 z-0" />
+        <RotateCcw aria-hidden className="relative z-10 size-3.5" />
+      </button>
+    </div>
   );
 }
 

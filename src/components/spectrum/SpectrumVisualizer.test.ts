@@ -7,6 +7,7 @@ import {
   createWaveformDataScopeKey,
   createWaveformRenderDataStore,
   createWaveformSharedTileCacheForFile,
+  formatWaveformTimestampAriaText,
   normalizeWaveformPathKey,
   projectWaveformTrackIdentity,
   resolveTrackSpectrumWaveformResourcePreloadPlans,
@@ -16,6 +17,7 @@ import {
   resolvePlaybackSnapshotDurationMs,
   resolveQuantizedWaveformDisplayPeak,
   resolveTrackWaveformInitialStatus,
+  resolveWaveformClickToSeek,
   resolveWaveformContentWidth,
   resolveWaveformCanvasColor,
   resolveWaveformLoadingColorChannels,
@@ -36,6 +38,7 @@ import {
   resolveWaveformPlayheadCssVariables,
   resolveWaveformPlayheadDrag,
   resolveWaveformPlayheadDragPreview,
+  resolveWaveformPlayheadKeyboardSeek,
   resolveWaveformPlayheadStyle,
   resolveWaveformPointerAnchorViewportX,
   resolveWaveformPresentationSelection,
@@ -44,10 +47,12 @@ import {
   resolveWaveformSelectionDrag,
   resolveWaveformSelectionDragPreview,
   resolveWaveformSelectionGeometry,
+  resolveWaveformSelectionKeyboardEdit,
   resolveWaveformSelectionMarkerLayout,
   resolveWaveformSessionFrame,
   resolveWaveformSessionViewportFrame,
   resolveWaveformSelectionStartScrollLeft,
+  resolveWaveformSliderKeyboardStep,
   resolveWaveformTileAvailabilityPresentationPlan,
   resolveWaveformTileLoadResultPolicy,
   resolveWaveformTilePeakAtSeconds,
@@ -55,6 +60,8 @@ import {
   resolveWaveformTileRequestStartPolicy,
   resolveWaveformTransaction,
   resolveWaveformViewportAudioSeconds,
+  resolveWaveformViewportControlState,
+  resolveWaveformViewportKeyboardCommand,
   resolveWaveformViewportModel,
   resolveWaveformWheelAxisDeltas,
   resolveWaveformWheelDeltas,
@@ -1432,5 +1439,292 @@ describe("SpectrumVisualizer tile peak projection", () => {
       }),
       [0, 1, 2],
     );
+  });
+});
+
+describe("SpectrumVisualizer accessible slider and keyboard controls", () => {
+  test("formats timestamps into plain-language aria-valuetext strings", () => {
+    assert.equal(formatWaveformTimestampAriaText(0), "0 seconds");
+    assert.equal(formatWaveformTimestampAriaText(-3), "0 seconds");
+    assert.equal(formatWaveformTimestampAriaText(Number.NaN), "0 seconds");
+    assert.equal(formatWaveformTimestampAriaText(1), "1 second");
+    assert.equal(formatWaveformTimestampAriaText(12.5), "12.5 seconds");
+    assert.equal(formatWaveformTimestampAriaText(60), "1 minute 0 seconds");
+    assert.equal(formatWaveformTimestampAriaText(72.5), "1 minute 12.5 seconds");
+    assert.equal(formatWaveformTimestampAriaText(3_661.2), "1 hour 1 minute 1.2 seconds");
+  });
+
+  test("resolves fine, coarse, and boundary keyboard steps with clamping", () => {
+    assert.equal(
+      resolveWaveformSliderKeyboardStep({
+        currentSeconds: 10,
+        key: "ArrowRight",
+        maxSeconds: 30,
+        minSeconds: 5,
+      }),
+      10.5,
+    );
+    assert.equal(
+      resolveWaveformSliderKeyboardStep({
+        currentSeconds: 10,
+        key: "ArrowLeft",
+        maxSeconds: 30,
+        minSeconds: 5,
+      }),
+      9.5,
+    );
+    assert.equal(
+      resolveWaveformSliderKeyboardStep({
+        currentSeconds: 10,
+        key: "ArrowUp",
+        maxSeconds: 30,
+        minSeconds: 5,
+        shiftKey: true,
+      }),
+      15,
+    );
+    assert.equal(
+      resolveWaveformSliderKeyboardStep({
+        currentSeconds: 10,
+        key: "ArrowDown",
+        maxSeconds: 30,
+        minSeconds: 5,
+        shiftKey: true,
+      }),
+      5,
+    );
+    assert.equal(
+      resolveWaveformSliderKeyboardStep({
+        currentSeconds: 10,
+        key: "PageUp",
+        maxSeconds: 12,
+        minSeconds: 5,
+      }),
+      12,
+    );
+    assert.equal(
+      resolveWaveformSliderKeyboardStep({
+        currentSeconds: 7,
+        key: "PageDown",
+        maxSeconds: 30,
+        minSeconds: 5,
+      }),
+      5,
+    );
+    assert.equal(
+      resolveWaveformSliderKeyboardStep({
+        currentSeconds: 10,
+        key: "Home",
+        maxSeconds: 30,
+        minSeconds: 5,
+      }),
+      5,
+    );
+    assert.equal(
+      resolveWaveformSliderKeyboardStep({
+        currentSeconds: 10,
+        key: "End",
+        maxSeconds: 30,
+        minSeconds: 5,
+      }),
+      30,
+    );
+    assert.equal(
+      resolveWaveformSliderKeyboardStep({
+        currentSeconds: 10,
+        key: "Enter",
+        maxSeconds: 30,
+        minSeconds: 5,
+      }),
+      null,
+    );
+  });
+
+  test("edits trim selection edges via keyboard without crossing or leaving audio bounds", () => {
+    assert.deepEqual(
+      resolveWaveformSelectionKeyboardEdit({
+        durationMs: 60_000,
+        edge: "start",
+        key: "ArrowRight",
+        selection: { end: 20, start: 10 },
+      }),
+      { end: 20, start: 10.5 },
+    );
+    assert.deepEqual(
+      resolveWaveformSelectionKeyboardEdit({
+        durationMs: 60_000,
+        edge: "start",
+        key: "End",
+        selection: { end: 20, start: 10 },
+      }),
+      { end: 20, start: 20 },
+    );
+    assert.deepEqual(
+      resolveWaveformSelectionKeyboardEdit({
+        durationMs: 60_000,
+        edge: "end",
+        key: "ArrowLeft",
+        selection: { end: 20, start: 10 },
+        shiftKey: true,
+      }),
+      { end: 15, start: 10 },
+    );
+    assert.deepEqual(
+      resolveWaveformSelectionKeyboardEdit({
+        durationMs: 60_000,
+        edge: "end",
+        key: "End",
+        selection: { end: 20, start: 10 },
+      }),
+      { end: 60, start: 10 },
+    );
+    assert.equal(
+      resolveWaveformSelectionKeyboardEdit({
+        durationMs: 60_000,
+        edge: "start",
+        key: "ArrowRight",
+        selection: { end: null, start: 10 },
+      }),
+      null,
+    );
+  });
+
+  test("resolves keyboard playhead seeks inside a complete selection", () => {
+    assert.deepEqual(
+      resolveWaveformPlayheadKeyboardSeek({
+        currentSeconds: 12,
+        key: "ArrowRight",
+        selection: { end: 20, start: 10 },
+      }),
+      { endMs: 20_000, positionMs: 12_500 },
+    );
+    assert.deepEqual(
+      resolveWaveformPlayheadKeyboardSeek({
+        currentSeconds: 12,
+        key: "PageUp",
+        selection: { end: 20, start: 10 },
+      }),
+      { endMs: 20_000, positionMs: 17_000 },
+    );
+    assert.deepEqual(
+      resolveWaveformPlayheadKeyboardSeek({
+        currentSeconds: 12,
+        key: "Home",
+        selection: { end: 20, start: 10 },
+      }),
+      { endMs: 20_000, positionMs: 10_000 },
+    );
+    assert.equal(
+      resolveWaveformPlayheadKeyboardSeek({
+        currentSeconds: 12,
+        key: "ArrowRight",
+        selection: { end: 10, start: 10 },
+      }),
+      null,
+    );
+  });
+
+  test("resolves single-pointer click-to-seek only inside the active selection", () => {
+    const viewport = resolveWaveformViewportModel({
+      durationMs: 60_000,
+      focusSeconds: null,
+      maximumPixelsPerSecond: 100,
+      pixelsPerSecond: 20,
+      scrollLeft: 0,
+      viewportWidth: 640,
+    });
+    const hostRect = { left: 100, width: 640 };
+
+    // Visual padding is 2s (40px at 20px/s), so audio 15s is at viewportX = 340 => clientX = 440
+    assert.deepEqual(
+      resolveWaveformClickToSeek({
+        hostRect,
+        pointerClientX: 440,
+        selection: { end: 30, start: 10 },
+        viewport,
+      }),
+      { endMs: 30_000, positionMs: 15_000 },
+    );
+
+    // Click before selection start (audio 5s => viewportX = 140 => clientX = 240) returns null
+    assert.equal(
+      resolveWaveformClickToSeek({
+        hostRect,
+        pointerClientX: 240,
+        selection: { end: 30, start: 10 },
+        viewport,
+      }),
+      null,
+    );
+
+    // Click after selection end (audio 29s + 2s padding = 620px; test with end=20s and audio 25s => viewportX = 540 => clientX = 640)
+    assert.equal(
+      resolveWaveformClickToSeek({
+        hostRect,
+        pointerClientX: 640,
+        selection: { end: 20, start: 10 },
+        viewport,
+      }),
+      null,
+    );
+  });
+
+  test("maps waveform viewport keyboard shortcuts and computes toolbar control bounds", () => {
+    const viewport = resolveWaveformViewportModel({
+      durationMs: 120_000,
+      focusSeconds: null,
+      maximumPixelsPerSecond: 100,
+      pixelsPerSecond: 20,
+      scrollLeft: 100,
+      viewportWidth: 400,
+    });
+
+    assert.deepEqual(resolveWaveformViewportKeyboardCommand({ key: "+", viewport }), {
+      anchorViewportX: 200,
+      deltaY: -180,
+      kind: "zoom",
+    });
+    assert.deepEqual(resolveWaveformViewportKeyboardCommand({ key: "-", viewport }), {
+      anchorViewportX: 200,
+      deltaY: 180,
+      kind: "zoom",
+    });
+    assert.deepEqual(resolveWaveformViewportKeyboardCommand({ key: "0", viewport }), {
+      kind: "reset-zoom",
+    });
+    assert.deepEqual(resolveWaveformViewportKeyboardCommand({ key: "[", viewport }), {
+      deltaX: -100,
+      kind: "pan",
+    });
+    assert.deepEqual(resolveWaveformViewportKeyboardCommand({ key: "]", viewport }), {
+      deltaX: 100,
+      kind: "pan",
+    });
+    assert.equal(
+      resolveWaveformViewportKeyboardCommand({ ctrlKey: true, key: "+", viewport }),
+      null,
+    );
+
+    assert.deepEqual(resolveWaveformViewportControlState(viewport), {
+      canPanLeft: true,
+      canPanRight: true,
+      canZoomIn: true,
+      canZoomOut: true,
+    });
+
+    const minViewport = resolveWaveformViewportModel({
+      durationMs: 120_000,
+      focusSeconds: null,
+      maximumPixelsPerSecond: 100,
+      pixelsPerSecond: 1,
+      scrollLeft: 0,
+      viewportWidth: 400,
+    });
+    assert.deepEqual(resolveWaveformViewportControlState(minViewport), {
+      canPanLeft: false,
+      canPanRight: true,
+      canZoomIn: true,
+      canZoomOut: false,
+    });
   });
 });
