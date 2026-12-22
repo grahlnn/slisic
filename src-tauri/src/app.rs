@@ -224,6 +224,7 @@ pub fn run() {
                     );
                     let db_options = InitDbOptions::local_app().changefeed_gc_interval(None);
                     init_db_with_options(db_path, db_options).await?;
+                    domain::playlists::repo::initialize_collection_graph_on_startup().await?;
                     let database_has_authoritative_state =
                         domain::playlists::repo::has_collections().await?
                             || !domain::downloads::repo::list_tasks().await?.is_empty();
