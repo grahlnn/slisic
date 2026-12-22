@@ -1980,10 +1980,11 @@ impl AudioStyleRecommendationRuntime {
             return Ok(());
         }
 
-        let ffmpeg_path = crate::utils::binaries::ensure_managed_binary(
+        let ffmpeg_path = crate::utils::binaries::ensure_managed_binary_async(
             &self.app,
             crate::utils::binaries::ManagedBinary::Ffmpeg,
         )
+        .await
         .map_err(|error| anyhow!(error))?;
         log::info!(
             target: AUDIO_STYLE_LOG_TARGET,

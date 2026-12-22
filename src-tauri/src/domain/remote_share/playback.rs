@@ -624,12 +624,9 @@ pub(super) async fn remote_source(app: &AppHandle, track: &PlaybackTrack) -> Rem
     if metadata.len() == 0 {
         return Err(RemoteShareError::internal("empty audio file"));
     }
-    let app = app.clone();
-    let ffmpeg_path =
-        task::spawn_blocking(move || ensure_managed_binary(&app, ManagedBinary::Ffmpeg))
-            .await
-            .map_err(|error| RemoteShareError::internal(error.to_string()))?
-            .map_err(RemoteShareError::internal)?;
+    let ffmpeg_path = ensure_managed_binary_async(app, ManagedBinary::Ffmpeg)
+        .await
+        .map_err(RemoteShareError::internal)?;
     Ok(Source {
         ffmpeg_path,
         file_path: track.file_path.clone(),

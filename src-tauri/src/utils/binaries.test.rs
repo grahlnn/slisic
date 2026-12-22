@@ -1,12 +1,13 @@
 use super::binaries::{
     ArchiveKind, BinaryInstallState, BinaryMaintenanceActivity, DownloadPlan, GitHubLatestRelease,
     GitHubLatestReleaseAsset, GitHubReleaseAssetMatcher, ManagedBinary, RemoteIdentity,
-    StagedBinary, acquire_managed_binary_usage, activate_managed_binary_if_idle,
-    activate_staged_binary, binary_http_retry_delay, build_ffmpeg_plan_for_target,
-    build_github_api_url, build_github_download_url, build_ytdlp_plan_from_release,
-    checksum_for_plan, managed_binary_usage_snapshot, needs_install_or_update,
-    parse_github_asset_digest, parse_sha256, read_binary_version, release_asset_matcher_matches,
-    select_release_asset_name, should_retry_binary_http_status, stage_binary_update_in_dir,
+    StagedBinary, acquire_managed_binary_foreground_usage, acquire_managed_binary_usage,
+    activate_managed_binary_if_idle, activate_staged_binary, binary_http_retry_delay,
+    build_ffmpeg_plan_for_target, build_github_api_url, build_github_download_url,
+    build_ytdlp_plan_from_release, checksum_for_plan, managed_binary_usage_snapshot,
+    needs_install_or_update, parse_github_asset_digest, parse_sha256, read_binary_version,
+    release_asset_matcher_matches, select_release_asset_name, should_retry_binary_http_status,
+    stage_binary_update_in_dir, wait_for_managed_binary_foreground_release_async,
     with_binary_kind_lock,
 };
 use sha2::{Digest, Sha256};
@@ -16,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static BINARY_USAGE_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
@@ -512,6 +513,154 @@ fn activate_staged_binary_keeps_current_binary_when_staged_source_is_missing() {
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn wait_for_managed_binary_foreground_release_async_yields_without_blocking_tokio_worker() {
+    let _test_lock = BINARY_USAGE_TEST_LOCK.lock().expect("usage test lock");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_time()
+        .build()
+        .expect("single-worker tokio runtime should build");
+
+    runtime.block_on(async {
+        let guard = acquire_managed_binary_foreground_usage(ManagedBinary::Ffmpeg);
+        let resumed = Arc::new(AtomicBool::new(false));
+        let resumed_flag = Arc::clone(&resumed);
+
+        let waiter = tokio::spawn(async move {
+            wait_for_managed_binary_foreground_release_async(ManagedBinary::Ffmpeg).await;
+            resumed_flag.store(true, Ordering::SeqCst);
+            Instant::now()
+        });
+
+        tokio::task::yield_now().await;
+
+        let timer_started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let timer_elapsed = timer_started.elapsed();
+        assert!(
+            timer_elapsed < Duration::from_millis(50),
+            "sibling Tokio timer should not stall while foreground guard is held (elapsed={timer_elapsed:?})"
+        );
+        assert!(
+            !resumed.load(Ordering::SeqCst),
+            "waiter must remain suspended while foreground guard is held"
+        );
+
+        let dropped_at = Instant::now();
+        drop(guard);
+
+        let resumed_at = tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("waiter should resume promptly after foreground guard drops")
+            .expect("waiter task should not panic");
+        let wakeup_latency = resumed_at.saturating_duration_since(dropped_at);
+        assert!(
+            wakeup_latency < Duration::from_millis(20),
+            "Notify-based waiter should wake immediately on guard drop (latency={wakeup_latency:?})"
+        );
+    });
+}
+
+#[test]
+fn wait_for_managed_binary_foreground_release_async_waits_for_all_nested_guards_and_is_per_binary()
+{
+    let _test_lock = BINARY_USAGE_TEST_LOCK.lock().expect("usage test lock");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_time()
+        .build()
+        .expect("single-worker tokio runtime should build");
+
+    runtime.block_on(async {
+        let guard_a = acquire_managed_binary_foreground_usage(ManagedBinary::Ffmpeg);
+        let guard_b = acquire_managed_binary_foreground_usage(ManagedBinary::Ffmpeg);
+
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            wait_for_managed_binary_foreground_release_async(ManagedBinary::YtDlp),
+        )
+        .await
+        .expect("ffmpeg foreground guards must not block yt-dlp waiters");
+
+        let resumed = Arc::new(AtomicBool::new(false));
+        let resumed_flag = Arc::clone(&resumed);
+        let waiter = tokio::spawn(async move {
+            wait_for_managed_binary_foreground_release_async(ManagedBinary::Ffmpeg).await;
+            resumed_flag.store(true, Ordering::SeqCst);
+        });
+
+        tokio::task::yield_now().await;
+        drop(guard_a);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            !resumed.load(Ordering::SeqCst),
+            "waiter must stay suspended until the last foreground guard drops"
+        );
+
+        drop(guard_b);
+        tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("waiter should resume once all foreground guards drop")
+            .expect("waiter task should not panic");
+        assert!(resumed.load(Ordering::SeqCst));
+    });
+}
+
+#[test]
+fn spawn_blocking_binary_kind_lock_does_not_stall_sibling_tokio_timer() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_time()
+        .build()
+        .expect("single-worker tokio runtime should build");
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    let holder = thread::spawn(move || {
+        with_binary_kind_lock(ManagedBinary::YtDlp, || {
+            entered_tx.send(()).expect("lock enter signal should send");
+            release_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("lock release signal should arrive");
+            Ok(())
+        })
+        .expect("holder locked work should succeed");
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("holder should acquire binary operation lock");
+
+    runtime.block_on(async {
+        let waiter = tokio::spawn(async {
+            tokio::task::spawn_blocking(|| with_binary_kind_lock(ManagedBinary::YtDlp, || Ok(())))
+                .await
+                .expect("spawn_blocking task should join")
+                .expect("contended binary kind lock should succeed after release");
+        });
+
+        tokio::task::yield_now().await;
+
+        let timer_started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let timer_elapsed = timer_started.elapsed();
+        assert!(
+            timer_elapsed < Duration::from_millis(50),
+            "sibling Tokio timer should stay responsive while spawn_blocking waits on binary operation lock (elapsed={timer_elapsed:?})"
+        );
+
+        release_tx.send(()).expect("lock release signal should send");
+        tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("spawn_blocking waiter should complete after lock release")
+            .expect("waiter task should not panic");
+    });
+
+    holder.join().expect("holder thread should join");
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

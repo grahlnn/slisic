@@ -26,7 +26,7 @@ use crate::domain::playlists::model::LoudnessProfile;
 #[cfg(not(test))]
 use crate::utils::binaries::{
     ManagedBinary, acquire_managed_binary_foreground_usage, acquire_managed_binary_usage,
-    ensure_managed_binary,
+    ensure_managed_binary_async,
 };
 #[cfg(not(test))]
 use anyhow::{Context, Result, anyhow, bail};
@@ -479,7 +479,7 @@ async fn play_tracks_with_initial_track(
     }
 
     let active_binary_task = acquire_managed_binary_usage(ManagedBinary::Ffmpeg, "player");
-    let playback = runtime.playback()?;
+    let playback = runtime.playback().await?;
     if !runtime.is_playback_start_request_current(&start_request) {
         emit_player_trace(
             "player-session-superseded-after-playback",
@@ -826,7 +826,7 @@ pub async fn play_track_in_current_session(
         pause_after_start,
     )?;
     let active_binary_task = acquire_managed_binary_usage(ManagedBinary::Ffmpeg, "player");
-    let playback = runtime.playback()?;
+    let playback = runtime.playback().await?;
     if !runtime.is_spectrum_playback_scope_active(scope)? {
         emit_player_trace(
             "player-spectrum-play-rejected",
@@ -1373,8 +1373,9 @@ pub async fn analyze_track_waveform(
     end: Option<u32>,
 ) -> Result<TrackWaveform> {
     let active_binary_task = acquire_managed_binary_usage(ManagedBinary::Ffmpeg, "player_waveform");
-    let ffmpeg_path =
-        ensure_managed_binary(app, ManagedBinary::Ffmpeg).map_err(|error| anyhow!(error))?;
+    let ffmpeg_path = ensure_managed_binary_async(app, ManagedBinary::Ffmpeg)
+        .await
+        .map_err(|error| anyhow!(error))?;
     tauri::async_runtime::spawn_blocking(move || {
         let _active_binary_task = active_binary_task;
         waveform::analyze_track_waveform_with_binary(&ffmpeg_path, file_path, start, end)
@@ -1392,8 +1393,9 @@ pub async fn prepare_track_waveform(
     end: Option<u32>,
 ) -> Result<TrackWaveformSummary> {
     let active_binary_task = acquire_managed_binary_usage(ManagedBinary::Ffmpeg, "player_waveform");
-    let ffmpeg_path =
-        ensure_managed_binary(app, ManagedBinary::Ffmpeg).map_err(|error| anyhow!(error))?;
+    let ffmpeg_path = ensure_managed_binary_async(app, ManagedBinary::Ffmpeg)
+        .await
+        .map_err(|error| anyhow!(error))?;
     let cache_root = waveform_cache_root(app)?;
 
     tauri::async_runtime::spawn_blocking(move || {
@@ -1416,8 +1418,9 @@ pub async fn get_track_waveform_tile(
     tile_width: u32,
 ) -> Result<TrackWaveformTile> {
     let active_binary_task = acquire_managed_binary_usage(ManagedBinary::Ffmpeg, "player_waveform");
-    let ffmpeg_path =
-        ensure_managed_binary(app, ManagedBinary::Ffmpeg).map_err(|error| anyhow!(error))?;
+    let ffmpeg_path = ensure_managed_binary_async(app, ManagedBinary::Ffmpeg)
+        .await
+        .map_err(|error| anyhow!(error))?;
     let cache_root = waveform_cache_root(app)?;
 
     tauri::async_runtime::spawn_blocking(move || {
@@ -1537,7 +1540,15 @@ impl PlayerRuntime {
         self.start_requests.is_current(handle)
     }
 
-    fn playback(&self) -> Result<Playback> {
+    async fn playback(&self) -> Result<Playback> {
+        if let Some(current) = self.current_playback()? {
+            return Ok(current);
+        }
+
+        let ffmpeg_path = ensure_managed_binary_async(&self.app, ManagedBinary::Ffmpeg)
+            .await
+            .map_err(|error| anyhow!(error))?;
+
         let mut playback = self
             .playback
             .lock()
@@ -1547,8 +1558,6 @@ impl PlayerRuntime {
             return Ok(current.clone());
         }
 
-        let ffmpeg_path = ensure_managed_binary(&self.app, ManagedBinary::Ffmpeg)
-            .map_err(|error| anyhow!(error))?;
         let created = Playback::builder(ffmpeg_path)
             .default_normalization(backend_playback_normalization())
             .build()

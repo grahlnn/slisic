@@ -15,6 +15,7 @@ use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
+use tokio::sync::Notify;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -40,6 +41,8 @@ static BINARY_USAGE_TRACKERS: LazyLock<[Mutex<BTreeMap<&'static str, usize>>; 2]
     LazyLock::new(|| [Mutex::new(BTreeMap::new()), Mutex::new(BTreeMap::new())]);
 static BINARY_FOREGROUND_USAGE: LazyLock<[AtomicUsize; 2]> =
     LazyLock::new(|| [AtomicUsize::new(0), AtomicUsize::new(0)]);
+static BINARY_FOREGROUND_RELEASE_NOTIFY: LazyLock<[Notify; 2]> =
+    LazyLock::new(|| [Notify::new(), Notify::new()]);
 const FOREGROUND_RELEASE_WAIT_MS: u64 = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,7 +192,9 @@ impl Drop for ManagedBinaryUsageGuard {
 
 impl Drop for ManagedBinaryForegroundUsageGuard {
     fn drop(&mut self) {
-        binary_foreground_usage(self.kind).fetch_sub(1, Ordering::SeqCst);
+        if binary_foreground_usage(self.kind).fetch_sub(1, Ordering::SeqCst) == 1 {
+            binary_foreground_release_notify(self.kind).notify_waiters();
+        }
     }
 }
 
@@ -213,6 +218,23 @@ pub(crate) fn wait_for_managed_binary_foreground_release(kind: ManagedBinary) {
     }
 }
 
+pub(crate) async fn wait_for_managed_binary_foreground_release_async(kind: ManagedBinary) {
+    let usage = binary_foreground_usage(kind);
+    let notify = binary_foreground_release_notify(kind);
+    loop {
+        if usage.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if usage.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        notified.await;
+    }
+}
+
 pub(crate) fn managed_binary_usage_snapshot(kind: ManagedBinary) -> ManagedBinaryUsageSnapshot {
     let usages = binary_usage_tracker(kind)
         .lock()
@@ -233,6 +255,13 @@ fn binary_foreground_usage(kind: ManagedBinary) -> &'static AtomicUsize {
     match kind {
         ManagedBinary::Ffmpeg => &BINARY_FOREGROUND_USAGE[0],
         ManagedBinary::YtDlp => &BINARY_FOREGROUND_USAGE[1],
+    }
+}
+
+fn binary_foreground_release_notify(kind: ManagedBinary) -> &'static Notify {
+    match kind {
+        ManagedBinary::Ffmpeg => &BINARY_FOREGROUND_RELEASE_NOTIFY[0],
+        ManagedBinary::YtDlp => &BINARY_FOREGROUND_RELEASE_NOTIFY[1],
     }
 }
 
@@ -324,6 +353,16 @@ pub(crate) fn ensure_managed_binary(
         install_binary(app, kind, &plan, &install_path, &state_path, &client)?;
         Ok(install_path)
     })
+}
+
+pub(crate) async fn ensure_managed_binary_async(
+    app: &AppHandle,
+    kind: ManagedBinary,
+) -> Result<PathBuf, String> {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || ensure_managed_binary(&app, kind))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 fn run_maintenance_cycle(app: &AppHandle, activity: &BinaryMaintenanceActivity) {

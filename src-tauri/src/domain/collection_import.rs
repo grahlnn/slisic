@@ -895,10 +895,11 @@ pub async fn import_local_collection(
     let save_root = crate::domain::meta::service::resolve_save_root(&app)
         .await
         .map_err(|error| error.to_string())?;
-    let ffmpeg_path = crate::utils::binaries::ensure_managed_binary(
+    let ffmpeg_path = crate::utils::binaries::ensure_managed_binary_async(
         &app,
         crate::utils::binaries::ManagedBinary::Ffmpeg,
     )
+    .await
     .map_err(|error| error.to_string())?;
 
     import_local_collection_folder_with_task_signal(

@@ -8,8 +8,8 @@ use super::playlists::model::LoudnessProfile;
 use super::playlists::repo as playlists_repo;
 #[cfg(not(test))]
 use crate::utils::binaries::{
-    ManagedBinary, acquire_managed_binary_usage, ensure_managed_binary,
-    wait_for_managed_binary_foreground_release,
+    ManagedBinary, acquire_managed_binary_usage, ensure_managed_binary_async,
+    wait_for_managed_binary_foreground_release_async,
 };
 #[cfg(not(test))]
 use anyhow::bail;
@@ -1128,9 +1128,10 @@ async fn measure_and_persist_loudness(
             return Ok(persisted.integrated_lufs);
         }
 
-        wait_for_managed_binary_foreground_release(ManagedBinary::Ffmpeg);
+        wait_for_managed_binary_foreground_release_async(ManagedBinary::Ffmpeg).await;
         let _guard = acquire_managed_binary_usage(ManagedBinary::Ffmpeg, "loudness_evidence");
-        let ffmpeg_path = ensure_managed_binary(&runtime.app, ManagedBinary::Ffmpeg)
+        let ffmpeg_path = ensure_managed_binary_async(&runtime.app, ManagedBinary::Ffmpeg)
+            .await
             .map_err(|error| anyhow!(error))?;
         let analysis = run_loudness_analysis(ffmpeg_path, current_request.clone()).await?;
         let profile = loudness_profile_from_analysis(analysis)?;
