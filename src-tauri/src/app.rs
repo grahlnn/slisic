@@ -230,7 +230,7 @@ pub fn run() {
                     domain::playlists::repo::initialize_collection_graph_on_startup().await?;
                     let database_has_authoritative_state =
                         domain::playlists::repo::has_collections().await?
-                            || !domain::downloads::repo::list_tasks().await?.is_empty();
+                            || domain::downloads::repo::has_tasks().await?;
                     if !database_existed_before_startup || !database_has_authoritative_state {
                         match utils::core::cleanup_derived_state_for_blank_database(
                             &local_data_dir,

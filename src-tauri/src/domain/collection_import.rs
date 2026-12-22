@@ -2620,7 +2620,7 @@ pub(crate) async fn repair_stale_single_source_collections(save_root: &Path) -> 
     let mut repaired = 0;
     let mut tasks_by_collection = std::collections::HashMap::<String, Vec<DownloadTask>>::new();
 
-    for task in download_repo::list_tasks().await? {
+    for task in download_repo::list_single_source_collection_tasks().await? {
         if task.source_kind != Some(CollectionSourceKind::Single) {
             continue;
         }
