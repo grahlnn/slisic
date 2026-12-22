@@ -47,7 +47,6 @@ export const commands = {
 	width: number | null,
 	height: number | null,
 } | null) => __TAURI_INVOKE<void>("create_window", { name, options }),
-	runBunHelloSidecar: (input: string | null) => typedError<BunSidecarOutput, string>(__TAURI_INVOKE("run_bun_hello_sidecar", { input })),
 	getMetaInfo: () => typedError<{
 	save_path: string | null,
 } | null, string>(__TAURI_INVOKE("get_meta_info")),
@@ -254,13 +253,6 @@ export type AddExcludeResult = {
  *  concrete token such as the current timestamp.
  */
 export type AutoFill = string | null;
-
-export type BunSidecarOutput = {
-	ok: boolean,
-	status: number | null,
-	stdout: string,
-	stderr: string,
-};
 
 export type Collection = {
 	name: string,
