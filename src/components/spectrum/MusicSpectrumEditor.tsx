@@ -83,6 +83,7 @@ export interface MusicSpectrumEditorProps {
     commitPlaybackStatus?: TrackSpectrumPlaybackStatusCommit,
   ) => void;
   onPlaybackControlReady?: (control: TrackSpectrumPlaybackControl | null) => void;
+  onPlaybackStatusChange?: TrackSpectrumPlaybackStatusCommit;
   onNewTitleActivate?: () => void;
   onTitleChange: (value: string) => void;
 }
@@ -170,6 +171,7 @@ export const MusicSpectrumEditor = forwardRef<EditableTitleHandle, MusicSpectrum
       onReset,
       onSelectionCommit,
       onPlaybackControlReady,
+      onPlaybackStatusChange,
       onNewTitleActivate,
       onTitleChange,
     },
@@ -235,6 +237,7 @@ export const MusicSpectrumEditor = forwardRef<EditableTitleHandle, MusicSpectrum
                   renderDataStore={waveformRenderDataStore}
                   selection={selection}
                   onPlaybackControlReady={onPlaybackControlReady}
+                  onPlaybackStatusChange={onPlaybackStatusChange}
                   onSelectionCommit={onSelectionCommit}
                 />
               </motion.div>

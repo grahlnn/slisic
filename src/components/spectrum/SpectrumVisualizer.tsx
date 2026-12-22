@@ -138,7 +138,6 @@ export type {
   WaveformSelectionRange,
 } from "./SpectrumVisualizer.model";
 
-const PLAYBACK_STATUS_POLL_MS = 250;
 const WAVEFORM_TILE_CACHE_LIMIT = 256;
 const WAVEFORM_TILE_LOAD_CONCURRENCY = 2;
 const WAVEFORM_CANVAS_COLOR = {
@@ -304,6 +303,7 @@ type TrackSpectrumProps = {
     commitPlaybackStatus?: TrackSpectrumPlaybackStatusCommit,
   ) => void;
   onPlaybackControlReady?: (control: TrackSpectrumPlaybackControl | null) => void;
+  onPlaybackStatusChange?: TrackSpectrumPlaybackStatusCommit;
   playheadEnabled?: boolean;
   ports?: TrackSpectrumPorts;
   renderDataStore?: WaveformRenderDataStore;
@@ -1100,6 +1100,7 @@ function usePlaybackController(args: {
   enabled: boolean;
   filePath: string | null;
   hostRef: RefObject<HTMLDivElement | null>;
+  onPlaybackStatusChange?: TrackSpectrumPlaybackStatusCommit;
   playbackPort: TrackSpectrumPlaybackPort;
   selectionRef: RefObject<WaveformSelectionRange | null>;
   summaryDurationMs: number;
@@ -1246,39 +1247,12 @@ function usePlaybackController(args: {
       return undefined;
     }
 
-    let cancelled = false;
-    const poll = async () => {
-      try {
-        const status = await args.playbackPort.getPlaybackStatus();
-        if (!cancelled) {
-          commitPlaybackStatus(status);
-        }
-      } catch (error) {
-        if (!cancelled) {
-          console.error("Failed to refresh waveform playback status", error);
-          commitPlaybackStatus(null);
-        }
-      }
-    };
-
-    void poll();
-    const ownerWindow = args.hostRef.current?.ownerDocument.defaultView ?? window;
-    const intervalId = ownerWindow.setInterval(poll, PLAYBACK_STATUS_POLL_MS);
     return () => {
-      cancelled = true;
-      ownerWindow.clearInterval(intervalId);
       stopAnimation();
       snapshotRef.current = null;
       localPlaybackSnapshotRef.current = null;
     };
-  }, [
-    args.enabled,
-    args.filePath,
-    args.hostRef,
-    args.playbackPort,
-    commitPlaybackStatus,
-    stopAnimation,
-  ]);
+  }, [args.enabled, args.filePath, commitPlaybackStatus, stopAnimation]);
 
   useLayoutEffect(() => {
     syncPlayhead();
@@ -1300,6 +1274,7 @@ function usePlaybackController(args: {
           return true;
         }
         commitPlaybackStatus(status);
+        latestArgsRef.current.onPlaybackStatusChange?.(status);
         return true;
       })
       .catch((error) => {
@@ -1316,9 +1291,15 @@ function usePlaybackController(args: {
     syncPlayhead();
     void (beginPromise ?? Promise.resolve(true))
       .then((didBegin) =>
-        didBegin ? latestArgsRef.current.playbackPort.cancelPlaybackSeek() : Promise.resolve(null),
+        didBegin
+          ? latestArgsRef.current.playbackPort.cancelPlaybackSeek().then((status) => {
+              commitPlaybackStatus(status);
+              latestArgsRef.current.onPlaybackStatusChange?.(status);
+            })
+          : Promise.resolve().then(() => {
+              commitPlaybackStatus(null);
+            }),
       )
-      .then(commitPlaybackStatus)
       .catch((error) => {
         console.error("Failed to cancel waveform playback seek", error);
       });
@@ -1339,6 +1320,7 @@ function usePlaybackController(args: {
         if (didBegin) {
           const status = await latestArgsRef.current.playbackPort.cancelPlaybackSeek();
           commitPlaybackStatus(status);
+          latestArgsRef.current.onPlaybackStatusChange?.(status);
         }
         return;
       }
@@ -1357,6 +1339,7 @@ function usePlaybackController(args: {
       dragPreviewInputRef.current = null;
       localPlaybackSnapshotRef.current = null;
       commitPlaybackStatus(status);
+      latestArgsRef.current.onPlaybackStatusChange?.(status);
     },
     [commitPlaybackStatus, syncPlayhead],
   );
@@ -1481,6 +1464,7 @@ function TrackSpectrumSession(props: TrackSpectrumProps) {
     enabled: props.playheadEnabled === true,
     filePath: props.filePath,
     hostRef,
+    onPlaybackStatusChange: props.onPlaybackStatusChange,
     playbackPort: ports.playback,
     selectionRef,
     summaryDurationMs: waveformState.summary.duration_ms,

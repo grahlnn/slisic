@@ -68,6 +68,7 @@ export interface SpectrumMusicVirtualListProps {
     identity: SpectrumPlaybackIdentity | null,
     control: TrackSpectrumPlaybackControl | null,
   ) => void;
+  onPlaybackStatusChange?: TrackSpectrumPlaybackStatusCommit;
   onSelectionCommit: (
     id: string,
     range: MusicSpectrumSelection,
@@ -391,6 +392,7 @@ type SpectrumMusicVirtualListRowProps = SpectrumMusicVirtualListRowRenderModel &
     identity: SpectrumPlaybackIdentity | null,
     control: TrackSpectrumPlaybackControl | null,
   ) => void;
+  onPlaybackStatusChange?: TrackSpectrumPlaybackStatusCommit;
   onReset: (id: string) => void;
   onSelectionCommit: (
     id: string,
@@ -411,6 +413,7 @@ export function areSpectrumMusicVirtualListRowPropsEqual(
     left.onDelete === right.onDelete &&
     left.onPlaybackAction === right.onPlaybackAction &&
     left.onPlaybackControlReady === right.onPlaybackControlReady &&
+    left.onPlaybackStatusChange === right.onPlaybackStatusChange &&
     left.onReset === right.onReset &&
     left.onSelectionCommit === right.onSelectionCommit &&
     left.onTitleChange === right.onTitleChange &&
@@ -436,6 +439,7 @@ const SpectrumMusicVirtualListRow = memo(function SpectrumMusicVirtualListRow({
   onDelete,
   onPlaybackAction,
   onPlaybackControlReady,
+  onPlaybackStatusChange,
   onReset,
   onSelectionCommit,
   onTitleChange,
@@ -529,6 +533,7 @@ const SpectrumMusicVirtualListRow = memo(function SpectrumMusicVirtualListRow({
               ? undefined
               : (control) => onPlaybackControlReady(playbackIdentity, control)
           }
+          onPlaybackStatusChange={onPlaybackStatusChange}
           onSelectionCommit={(range, commitPlaybackStatus) =>
             onSelectionCommit(editor.id, range, commitPlaybackStatus)
           }
@@ -640,6 +645,7 @@ export function SpectrumMusicVirtualList({
   onActivateNewTitle,
   onPlaybackAction,
   onPlaybackControlReady,
+  onPlaybackStatusChange,
   onReset,
   onSelectionCommit,
   onTitleChange,
@@ -652,6 +658,7 @@ export function SpectrumMusicVirtualList({
     onDelete,
     onPlaybackAction,
     onPlaybackControlReady,
+    onPlaybackStatusChange,
     onReset,
     onSelectionCommit,
     onTitleChange,
@@ -671,6 +678,9 @@ export function SpectrumMusicVirtualList({
     },
     [],
   );
+  const handlePlaybackStatusChange = useCallback<TrackSpectrumPlaybackStatusCommit>((status) => {
+    handlersRef.current.onPlaybackStatusChange?.(status);
+  }, []);
   const handleDelete = useCallback((id: string) => {
     handlersRef.current.onDelete(id);
   }, []);
@@ -764,6 +774,7 @@ export function SpectrumMusicVirtualList({
       onDelete,
       onPlaybackAction,
       onPlaybackControlReady,
+      onPlaybackStatusChange,
       onReset,
       onSelectionCommit,
       onTitleChange,
@@ -773,6 +784,7 @@ export function SpectrumMusicVirtualList({
     onDelete,
     onPlaybackAction,
     onPlaybackControlReady,
+    onPlaybackStatusChange,
     onReset,
     onSelectionCommit,
     onTitleChange,
@@ -955,6 +967,7 @@ export function SpectrumMusicVirtualList({
             onActivateNewTitle={handleActivateNewTitle}
             onDelete={handleDelete}
             onPlaybackControlReady={handlePlaybackControlReady}
+            onPlaybackStatusChange={handlePlaybackStatusChange}
             onPlaybackAction={handlePlaybackAction}
             onReset={handleReset}
             onSelectionCommit={handleSelectionCommit}
