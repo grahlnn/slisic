@@ -53,6 +53,7 @@ export const AUDIO_SHADER_IDLE_PHASE_SPEED = 0;
 export const AUDIO_SHADER_PLAYING_PHASE_SPEED = 1.25;
 export const AUDIO_SHADER_MAX_PHASE_SPEED = 2.65;
 export const AUDIO_SHADER_MAX_PHASE_DELTA_MS = 34;
+export const AUDIO_SHADER_SETTLE_EPSILON = 0.001;
 export const AUDIO_SHADER_LIGHT_MESH_COLORS = [
   [0.737, 0.925, 0.965],
   [0.0, 0.667, 1.0],
@@ -80,10 +81,29 @@ export function resolveAudioShaderPhaseSpeed(frame: AudioShaderRenderFrame) {
   const travel = Math.min(1, Math.max(0, frame.travelGesture));
   const density = Math.min(1, Math.max(0, frame.densityPulse));
   const baseline = AUDIO_SHADER_PLAYING_PHASE_SPEED;
-  const targetSpeed =
-    baseline + speed * 0.72 + flow * 0.28 + travel * 0.2 + density * 0.1;
+  const targetSpeed = baseline + speed * 0.72 + flow * 0.28 + travel * 0.2 + density * 0.1;
 
-  return Math.min(AUDIO_SHADER_MAX_PHASE_SPEED, Math.max(AUDIO_SHADER_IDLE_PHASE_SPEED, targetSpeed));
+  return Math.min(
+    AUDIO_SHADER_MAX_PHASE_SPEED,
+    Math.max(AUDIO_SHADER_IDLE_PHASE_SPEED, targetSpeed),
+  );
+}
+
+export function shouldContinueAudioShaderAnimation(frame: AudioShaderRenderFrame) {
+  if (frame.reactiveAudioActive) {
+    return true;
+  }
+
+  return (
+    Math.abs(frame.accentGesture) > AUDIO_SHADER_SETTLE_EPSILON ||
+    Math.abs(frame.bendGesture) > AUDIO_SHADER_SETTLE_EPSILON ||
+    Math.abs(frame.densityPulse) > AUDIO_SHADER_SETTLE_EPSILON ||
+    Math.abs(frame.focusGesture) > AUDIO_SHADER_SETTLE_EPSILON ||
+    Math.abs(frame.flowGesture) > AUDIO_SHADER_SETTLE_EPSILON ||
+    Math.abs(frame.sizePulse) > AUDIO_SHADER_SETTLE_EPSILON ||
+    Math.abs(frame.speedPulse) > AUDIO_SHADER_SETTLE_EPSILON ||
+    Math.abs(frame.travelGesture) > AUDIO_SHADER_SETTLE_EPSILON
+  );
 }
 
 export function resolveAudioShaderPhaseDeltaMs(deltaMs: number) {
@@ -298,9 +318,7 @@ export function resolveSmoothedAudioShaderRenderFrame(args: {
   const brightEvent = Math.min(1, Math.pow(brightTransient, 0.82));
   const forwardEvent = Math.min(
     1,
-    Math.pow(gatedOnset, 0.82) * 0.92 +
-      Math.pow(gatedMovement, 0.72) * 0.28 +
-      brightEvent * 0.68,
+    Math.pow(gatedOnset, 0.82) * 0.92 + Math.pow(gatedMovement, 0.72) * 0.28 + brightEvent * 0.68,
   );
   const brightMaterialEvent = Math.min(1, Math.pow(brightEvent, 0.88));
   const speedTarget = resolveAudioShaderForwardImpulse({

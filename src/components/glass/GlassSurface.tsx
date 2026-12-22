@@ -4,7 +4,7 @@ import { usePrefersDarkColorScheme } from "@/src/components/colorScheme";
 import fragmentShaderSource from "@/src/shaders/glass/lens.fragment.glsl";
 import vertexShaderSource from "@/src/shaders/glass/vertex.glsl";
 
-type GlassSurfaceVariant = "button" | "titlebar";
+export type GlassSurfaceVariant = "button" | "titlebar";
 
 type GlassSurfaceProps = HTMLAttributes<HTMLSpanElement> & {
   variant: GlassSurfaceVariant;
@@ -20,12 +20,29 @@ type GlassUniforms = {
   variant: WebGLUniformLocation;
 };
 
-type GlassTarget = {
+export type GlassTarget = {
   element: HTMLElement;
   host: HTMLElement;
   readTheme: () => number;
   variant: GlassSurfaceVariant;
 };
+
+export function shouldContinueGlassSurfaceAnimation(state: {
+  variant: GlassSurfaceVariant;
+  theme: number;
+  targetTheme: number;
+  activation: number;
+  targetActivation: number;
+  pressed: number;
+  targetPressed: number;
+}) {
+  return (
+    Math.abs(state.theme - state.targetTheme) > 0.005 ||
+    Math.abs(state.activation - state.targetActivation) > 0.005 ||
+    Math.abs(state.pressed - state.targetPressed) > 0.005 ||
+    (state.variant === "button" && state.activation > 0.01)
+  );
+}
 
 const FULLSCREEN_TRIANGLES = new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]);
 
@@ -117,13 +134,16 @@ function approach(current: number, target: number, stiffness: number) {
   return current + (target - current) * stiffness;
 }
 
-class GlassSurfaceRenderer {
+export class GlassSurfaceRenderer {
   private animationFrameId: number | null = null;
+  private cachedTargetRect: DOMRect | null = null;
   private canvas: HTMLCanvasElement | null = null;
   private disposed = false;
+  private dprMediaQuery: MediaQueryList | null = null;
   private fragmentShader: WebGLShader | null = null;
   private gl: WebGLRenderingContext | null = null;
   private glContextLost = false;
+  private lastCssSize: { width: number; height: number } | null = null;
   private lastFrameMs = performance.now();
   private positionBuffer: WebGLBuffer | null = null;
   private positionLocation = -1;
@@ -142,8 +162,10 @@ class GlassSurfaceRenderer {
   private theme = 0;
 
   constructor(private target: GlassTarget) {
+    this.theme = target.readTheme();
     this.targetActivation = target.variant === "titlebar" ? 1 : 0;
     this.activation = this.targetActivation;
+    window.addEventListener("scroll", this.handleScroll, { capture: true, passive: true });
     this.attachTarget(target);
   }
 
@@ -156,6 +178,10 @@ class GlassSurfaceRenderer {
 
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    this.detachDevicePixelRatioListener();
+    window.removeEventListener("scroll", this.handleScroll, true);
+    this.cachedTargetRect = null;
+    this.lastCssSize = null;
 
     if (this.gl && this.positionBuffer) {
       this.gl.deleteBuffer(this.positionBuffer);
@@ -205,7 +231,7 @@ class GlassSurfaceRenderer {
       return;
     }
 
-    const rect = this.target.element.getBoundingClientRect();
+    const rect = (this.cachedTargetRect ??= this.target.element.getBoundingClientRect());
     if (rect.width <= 0 || rect.height <= 0) {
       return;
     }
@@ -220,6 +246,19 @@ class GlassSurfaceRenderer {
       return;
     }
 
+    const sameTarget =
+      this.target.element === target.element &&
+      this.target.host === target.host &&
+      this.target.variant === target.variant &&
+      Boolean(this.canvas?.isConnected);
+    if (sameTarget) {
+      this.target = target;
+      return;
+    }
+
+    this.cachedTargetRect = null;
+    this.lastCssSize = null;
+
     if (this.target.host !== target.host) {
       this.canvas?.remove();
       target.host.appendChild(this.resolveCanvas());
@@ -233,11 +272,7 @@ class GlassSurfaceRenderer {
     this.resizeObserver = null;
 
     if (this.gl || !this.initializationAttempted) {
-      this.resizeObserver = new ResizeObserver(() => {
-        this.resize();
-        this.wake();
-      });
-      this.resizeObserver.observe(this.target.element);
+      this.observeTargetResize();
     }
 
     this.resize();
@@ -258,11 +293,60 @@ class GlassSurfaceRenderer {
       this.initialize();
     }
 
-    if (!this.gl || !this.program || !this.uniforms) {
+    if (!this.gl || !this.program || !this.uniforms || this.animationFrameId !== null) {
       return;
     }
 
     this.animationFrameId = window.requestAnimationFrame(this.render);
+  }
+
+  private handleScroll = () => {
+    this.cachedTargetRect = null;
+  };
+
+  private detachDevicePixelRatioListener() {
+    if (!this.dprMediaQuery) {
+      return;
+    }
+
+    this.dprMediaQuery.removeEventListener("change", this.handleDevicePixelRatioChange);
+    this.dprMediaQuery = null;
+  }
+
+  private attachDevicePixelRatioListener() {
+    this.detachDevicePixelRatioListener();
+    if (this.disposed || typeof window.matchMedia !== "function") {
+      return;
+    }
+
+    const query = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    query.addEventListener("change", this.handleDevicePixelRatioChange);
+    this.dprMediaQuery = query;
+  }
+
+  private handleDevicePixelRatioChange = () => {
+    if (this.disposed) {
+      return;
+    }
+
+    this.attachDevicePixelRatioListener();
+    this.cachedTargetRect = null;
+    this.resize(this.lastCssSize ?? undefined);
+    this.wake();
+  };
+
+  private observeTargetResize() {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = new ResizeObserver((entries) => {
+      this.cachedTargetRect = null;
+      const entry = entries[entries.length - 1];
+      const contentRect = entry?.contentRect;
+      this.resize(
+        contentRect ? { width: contentRect.width, height: contentRect.height } : undefined,
+      );
+      this.wake();
+    });
+    this.resizeObserver.observe(this.target.element);
   }
 
   private resolveCanvas() {
@@ -364,18 +448,14 @@ class GlassSurfaceRenderer {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = new ResizeObserver(() => {
-      this.resize();
-      this.wake();
-    });
-    this.resizeObserver.observe(this.target.element);
+    this.observeTargetResize();
+    this.attachDevicePixelRatioListener();
     this.resize();
     this.wake();
   }
 
-  private resize() {
-    if (this.disposed || this.glContextLost || !this.gl || !this.uniforms) {
+  private resize(size?: { width: number; height: number }) {
+    if (this.disposed || this.glContextLost || !this.gl || !this.program || !this.uniforms) {
       return;
     }
 
@@ -383,22 +463,35 @@ class GlassSurfaceRenderer {
       return;
     }
 
-    const rect = this.target.element.getBoundingClientRect();
+    let widthCss: number;
+    let heightCss: number;
+    if (size) {
+      widthCss = size.width;
+      heightCss = size.height;
+    } else {
+      const rect = this.target.element.getBoundingClientRect();
+      this.cachedTargetRect = rect;
+      widthCss = rect.width;
+      heightCss = rect.height;
+    }
+    this.lastCssSize = { width: widthCss, height: heightCss };
+
     const ratio = resolveGlassDevicePixelRatio(window.devicePixelRatio);
-    const width = Math.max(1, Math.floor(rect.width * ratio));
-    const height = Math.max(1, Math.floor(rect.height * ratio));
+    const width = Math.max(1, Math.floor(widthCss * ratio));
+    const height = Math.max(1, Math.floor(heightCss * ratio));
 
     if (this.canvas.width !== width || this.canvas.height !== height) {
       this.canvas.width = width;
       this.canvas.height = height;
     }
 
-    if (this.gl.isContextLost()) {
+    if (typeof this.gl.isContextLost === "function" && this.gl.isContextLost()) {
       this.handleContextLost(new Event("webglcontextlost"));
       return;
     }
 
     this.gl.viewport(0, 0, width, height);
+    this.gl.useProgram(this.program);
     this.gl.uniform2f(this.uniforms.resolution, width, height);
   }
 
@@ -417,7 +510,7 @@ class GlassSurfaceRenderer {
       return;
     }
 
-    if (this.gl.isContextLost()) {
+    if (typeof this.gl.isContextLost === "function" && this.gl.isContextLost()) {
       this.handleContextLost(new Event("webglcontextlost"));
       return;
     }
@@ -425,24 +518,12 @@ class GlassSurfaceRenderer {
     const deltaSeconds = Math.min(Math.max((nowMs - this.lastFrameMs) / 1_000, 0), 0.05);
     this.lastFrameMs = nowMs;
     this.timeSeconds += deltaSeconds;
-    this.theme = approach(this.theme, this.target.readTheme(), 0.12);
+    const targetTheme = this.target.readTheme();
+    this.theme = approach(this.theme, targetTheme, 0.12);
     this.activation = approach(this.activation, this.targetActivation, 0.18);
     this.pressed = approach(this.pressed, this.targetPressed, 0.2);
     this.pointer.x = approach(this.pointer.x, this.targetPointer.x, 0.16);
     this.pointer.y = approach(this.pointer.y, this.targetPointer.y, 0.16);
-
-    this.resize();
-    if (
-      this.disposed ||
-      !this.gl ||
-      !this.program ||
-      !this.uniforms ||
-      !this.positionBuffer ||
-      this.positionLocation < 0 ||
-      this.glContextLost
-    ) {
-      return;
-    }
 
     this.gl.useProgram(this.program);
     this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.positionBuffer);
@@ -458,11 +539,15 @@ class GlassSurfaceRenderer {
     this.gl.clear(this.gl.COLOR_BUFFER_BIT);
     this.gl.drawArrays(this.gl.TRIANGLES, 0, 6);
 
-    const shouldContinue =
-      this.target.variant === "titlebar" ||
-      Math.abs(this.activation - this.targetActivation) > 0.005 ||
-      Math.abs(this.pressed - this.targetPressed) > 0.005 ||
-      this.activation > 0.01;
+    const shouldContinue = shouldContinueGlassSurfaceAnimation({
+      activation: this.activation,
+      pressed: this.pressed,
+      targetActivation: this.targetActivation,
+      targetPressed: this.targetPressed,
+      targetTheme,
+      theme: this.theme,
+      variant: this.target.variant,
+    });
     if (shouldContinue) {
       this.wake();
     }

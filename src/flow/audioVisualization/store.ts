@@ -103,7 +103,7 @@ export function clearAudioVisualizationFrame() {
   emitStoreChange();
 }
 
-function subscribeAudioVisualizationStore(listener: AudioVisualizationStoreListener) {
+export function subscribeAudioVisualizationStore(listener: AudioVisualizationStoreListener) {
   listeners.add(listener);
 
   return () => {
@@ -111,7 +111,7 @@ function subscribeAudioVisualizationStore(listener: AudioVisualizationStoreListe
   };
 }
 
-function readAudioVisualizationSnapshot() {
+export function readAudioVisualizationSnapshot() {
   return snapshot;
 }
 
