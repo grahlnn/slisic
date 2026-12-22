@@ -559,10 +559,8 @@ pub(crate) fn leaf_id_for(task_id: &Id, leaf_url: &str, group: Option<&Group>) -
 }
 
 pub(crate) fn normalize_url(url: &str) -> Result<String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        bail!("download url is empty");
-    }
+    let validated = parse_download_url(url).map_err(anyhow::Error::msg)?;
+    let trimmed = validated.as_str();
 
     if let Some(canonical) = normalize_youtube_watch_playlist_item_url(trimmed) {
         return Ok(canonical);
@@ -576,7 +574,7 @@ pub(crate) fn normalize_url(url: &str) -> Result<String> {
         return Ok(canonical);
     }
 
-    Ok(trimmed.to_string())
+    Ok(validated)
 }
 
 pub(crate) fn parse_download_url(text: &str) -> std::result::Result<String, String> {

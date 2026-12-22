@@ -1,8 +1,8 @@
 use super::model::CollectionSourceKind;
 use super::naming::{provider_segment, sanitize_path_component};
 use super::planning::{
-    expand_root_entries_to_planned_leafs, probe_root_with_limit, residual_collection_plan,
-    resolve_collection_plan, resolve_collection_plan_with_root_probe,
+    expand_root_entries_to_planned_leafs, normalize_url, probe_root_with_limit,
+    residual_collection_plan, resolve_collection_plan, resolve_collection_plan_with_root_probe,
     resolve_task_collection_folder, root_probe_parallelism, should_reprobe_single_leaf,
 };
 use super::repo::{list_tasks, save_task};
@@ -5472,4 +5472,30 @@ fn persist_enqueued_collection_plan_saves_residual_leaves_for_single_probe_start
 
         reset_db();
     });
+}
+
+#[test]
+fn normalize_url_rejects_flag_and_non_http_urls_while_preserving_youtube_canonicalization() {
+    assert!(normalize_url("--version").is_err());
+    assert!(normalize_url("file:///etc/passwd").is_err());
+    assert!(normalize_url("javascript:alert(1)").is_err());
+    assert!(normalize_url("https://example.com/a b").is_err());
+    assert!(normalize_url("https://example.com/a\nb").is_err());
+    assert!(normalize_url("   ").is_err());
+
+    assert_eq!(
+        normalize_url("https://youtu.be/abc12345678?si=test")
+            .expect("valid youtu.be URL should canonicalize"),
+        "https://www.youtube.com/watch?v=abc12345678"
+    );
+    assert_eq!(
+        normalize_url("https://www.youtube.com/watch?v=abc12345678&list=PL123&index=2")
+            .expect("valid youtube watch playlist item should canonicalize"),
+        "https://www.youtube.com/watch?v=abc12345678"
+    );
+    assert_eq!(
+        normalize_url("https://www.youtube.com/watch?v=abc12345678&list=PL123")
+            .expect("valid youtube playlist URL should canonicalize"),
+        "https://www.youtube.com/playlist?list=PL123"
+    );
 }

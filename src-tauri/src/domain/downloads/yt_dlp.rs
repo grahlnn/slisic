@@ -1,4 +1,5 @@
 use super::model::CollectionSourceKind;
+use super::planning::parse_download_url;
 use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use serde_json::Value;
@@ -144,27 +145,30 @@ impl CliYtDlpClient {
 
 impl YtDlpClient for CliYtDlpClient {
     fn probe_root_shell(&self, url: &str) -> Result<RootShellProbe> {
-        match classify_root_preference(url) {
-            CollectionSourceKind::Single => self.probe_leaf(url).map(root_shell_from_leaf_probe),
+        let url = parse_download_url(url).map_err(anyhow::Error::msg)?;
+        match classify_root_preference(&url) {
+            CollectionSourceKind::Single => self.probe_leaf(&url).map(root_shell_from_leaf_probe),
             CollectionSourceKind::List => {
-                let args = build_root_playlist_shell_probe_args(url);
-                parse_root_shell_probe(self.run_json_command(&args)?, url)
+                let args = build_root_playlist_shell_probe_args(&url);
+                parse_root_shell_probe(self.run_json_command(&args)?, &url)
             }
         }
     }
 
     fn probe_root(&self, url: &str) -> Result<RootProbe> {
-        match classify_root_preference(url) {
-            CollectionSourceKind::Single => self.probe_leaf(url).map(RootProbe::Single),
+        let url = parse_download_url(url).map_err(anyhow::Error::msg)?;
+        match classify_root_preference(&url) {
+            CollectionSourceKind::Single => self.probe_leaf(&url).map(RootProbe::Single),
             CollectionSourceKind::List => {
-                let args = build_root_playlist_probe_args(url);
-                parse_root_probe(self.run_json_command(&args)?, url)
+                let args = build_root_playlist_probe_args(&url);
+                parse_root_probe(self.run_json_command(&args)?, &url)
             }
         }
     }
 
     fn probe_leaf(&self, url: &str) -> Result<LeafProbe> {
-        let args = build_leaf_metadata_probe_args(url);
+        let url = parse_download_url(url).map_err(anyhow::Error::msg)?;
+        let args = build_leaf_metadata_probe_args(&url);
         parse_leaf_probe(self.run_json_command(&args)?)
     }
 
@@ -176,13 +180,11 @@ impl YtDlpClient for CliYtDlpClient {
         cookies_path: Option<&Path>,
         on_progress: &mut dyn FnMut(DownloadProgress),
     ) -> Result<DownloadedLeaf> {
+        let url = parse_download_url(url).map_err(anyhow::Error::msg)?;
         std::fs::create_dir_all(target_dir)
             .with_context(|| format!("failed to create {}", target_dir.display()))?;
 
-        let output_template = target_dir
-            .join(format!("{file_stem}.%(ext)s"))
-            .to_string_lossy()
-            .to_string();
+        let output_template = build_leaf_audio_output_template(target_dir, file_stem);
         log::info!(
             target: "downloads::yt_dlp",
             "spawn_download url={} target_dir={} file_stem={} output_template={}",
@@ -196,7 +198,7 @@ impl YtDlpClient for CliYtDlpClient {
             &self.ffmpeg_dir,
             &output_template,
             cookies_path,
-            url,
+            &url,
         ));
 
         let mut child = command.spawn().with_context(|| {
@@ -288,6 +290,14 @@ impl CliYtDlpClient {
     }
 }
 
+pub(crate) fn build_leaf_audio_output_template(target_dir: &Path, file_stem: &str) -> String {
+    let escaped_prefix = target_dir
+        .join(file_stem)
+        .to_string_lossy()
+        .replace('%', "%%");
+    format!("{escaped_prefix}.%(ext)s")
+}
+
 pub(crate) fn build_leaf_metadata_probe_args(url: &str) -> Vec<String> {
     [
         "-J",
@@ -296,6 +306,7 @@ pub(crate) fn build_leaf_metadata_probe_args(url: &str) -> Vec<String> {
         "--no-playlist",
         "--sleep-requests",
         "1.5",
+        "--",
         url,
     ]
     .into_iter()
@@ -342,13 +353,15 @@ pub(crate) fn build_leaf_audio_download_args(
         args.push(cookies_path.to_string_lossy().to_string());
     }
 
+    args.push("--".to_string());
     args.push(url.to_string());
     args
 }
 
 pub(crate) fn build_root_playlist_probe_args(url: &str) -> Vec<String> {
     let mut args = build_root_playlist_base_probe_args(url);
-    args.push("--flat-playlist".to_string());
+    let delimiter_index = args.len().saturating_sub(2);
+    args.insert(delimiter_index, "--flat-playlist".to_string());
     args
 }
 
@@ -372,6 +385,7 @@ fn build_root_playlist_base_probe_args(url: &str) -> Vec<String> {
         "--ignore-errors",
         "--extractor-args",
         YOUTUBE_PLAYLIST_EXTRACTOR_ARGS,
+        "--",
         url,
     ]
     .into_iter()
@@ -698,27 +712,37 @@ pub(crate) fn audio_duration_boundary_matches(boundary_ms: u32, duration_ms: u32
 
 fn resolve_leaf_reference_url(entry: &Value, input_url: &str, entry_type: &str) -> Option<String> {
     if let Some(url) = read_optional_string(entry, "webpage_url") {
-        return Some(url);
+        return parse_download_url(&url).ok();
     }
 
     if let Some(url) = read_optional_string(entry, "original_url") {
-        return Some(url);
+        return parse_download_url(&url).ok();
     }
 
     let raw_url = read_optional_string(entry, "url")?;
-    if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
-        return Some(raw_url);
+    if let Ok(validated) = parse_download_url(&raw_url) {
+        return Some(validated);
     }
 
-    if matches!(entry_type, "playlist" | "multi_video") && looks_like_youtube_root(input_url) {
-        return Some(format!("https://www.youtube.com/playlist?list={raw_url}"));
+    let trimmed_raw = raw_url.trim();
+    if looks_like_youtube_root(input_url) && is_safe_youtube_entry_id(trimmed_raw) {
+        let candidate = if matches!(entry_type, "playlist" | "multi_video") {
+            format!("https://www.youtube.com/playlist?list={trimmed_raw}")
+        } else {
+            format!("https://www.youtube.com/watch?v={trimmed_raw}")
+        };
+        return parse_download_url(&candidate).ok();
     }
 
-    if looks_like_youtube_root(input_url) {
-        return Some(format!("https://www.youtube.com/watch?v={raw_url}"));
-    }
+    None
+}
 
-    Some(raw_url)
+fn is_safe_youtube_entry_id(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with("--")
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
 }
 
 fn looks_like_youtube_root(url: &str) -> bool {
