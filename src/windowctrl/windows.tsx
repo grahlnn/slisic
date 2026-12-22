@@ -1,8 +1,9 @@
 import { cn } from "@/lib/utils";
 import { icons } from "@/src/assets/icons";
+import { IconButton } from "@/src/components/IconButton";
 import { Window } from "@tauri-apps/api/window";
 import type React from "react";
-import { type KeyboardEvent, type PropsWithChildren, memo, useMemo } from "react";
+import { type PropsWithChildren, memo, useMemo } from "react";
 import ReactDOM from "react-dom";
 import { useIsWindowFocus } from "../flow/windowFocus";
 import { useIsWindowMaximized } from "../flow/windowMaximized";
@@ -11,6 +12,7 @@ import { getWindowControlsPortal } from "./portal";
 const windowsControlsPortal = getWindowControlsPortal();
 
 interface WindowsButtonProps extends PropsWithChildren {
+  label: string;
   onClick?: () => void;
   className?: string;
   title?: string;
@@ -21,6 +23,7 @@ interface WindowsButtonProps extends PropsWithChildren {
 
 const WindowsButton = memo(function WindowsButton({
   children,
+  label,
   onClick,
   title,
   color,
@@ -28,28 +31,21 @@ const WindowsButton = memo(function WindowsButton({
   emphasizeColor,
   isWindowFocused,
 }: WindowsButtonProps) {
-  const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
-    if (event.key === "Enter" || event.key === " ") {
-      onClick?.();
-    }
-  };
-
   return (
     <div
       className={cn([
-        !isWindowFocused && "opacity-30 hover:opacity-100",
+        !isWindowFocused && "opacity-30 hover:opacity-100 focus-within:opacity-100",
         "transition-all duration-300",
       ])}
     >
-      <button
-        type="button"
+      <IconButton
+        label={label}
         onClick={onClick}
-        onKeyDown={handleKeyDown}
         className={cn(
-          "h-8 w-11.5 flex items-center justify-center",
-          "opacity-60 hover:opacity-100",
-          // isWindowFocused ? "opacity-60" : "opacity-30",
+          "h-8 w-11.5",
+          "opacity-60 hover:opacity-100 focus-visible:opacity-100",
           "text-[#090909] dark:text-[#f6f6f6]",
+          "focus-visible:-outline-offset-2",
           "transition-all",
           "pointer-events-auto",
           color
@@ -63,11 +59,10 @@ const WindowsButton = memo(function WindowsButton({
             ? ({ "--hover-text-color": emphasizeColor } as React.CSSProperties)
             : {}),
         }}
-        title={title}
-        tabIndex={0}
+        title={title ?? label}
       >
         {children}
-      </button>
+      </IconButton>
     </div>
   );
 });
@@ -79,13 +74,22 @@ const WindowsControlsCore = memo(function WindowsControlsCore() {
 
   return (
     <div className={cn(["flex items-center z-9999 relative transition duration-300"])}>
-      <WindowsButton onClick={() => appWindow.minimize()} isWindowFocused={windowFocused}>
+      <WindowsButton
+        label="Minimize"
+        onClick={() => appWindow.minimize()}
+        isWindowFocused={windowFocused}
+      >
         <icons.minus size={14} />
       </WindowsButton>
-      <WindowsButton onClick={() => appWindow.toggleMaximize()} isWindowFocused={windowFocused}>
+      <WindowsButton
+        label={maximized ? "Restore" : "Maximize"}
+        onClick={() => appWindow.toggleMaximize()}
+        isWindowFocused={windowFocused}
+      >
         {maximized ? <icons.stacksquare size={14} /> : <icons.square size={14} />}
       </WindowsButton>
       <WindowsButton
+        label="Close"
         onClick={() => appWindow.close()}
         color="#e81123"
         emphasizeColor="#f0f0f0"

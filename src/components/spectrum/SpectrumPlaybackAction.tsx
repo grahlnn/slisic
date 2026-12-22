@@ -8,7 +8,7 @@ import {
   type SpectrumPlaybackActionSnapshot,
   type SpectrumPlaybackActionKind,
 } from "./SpectrumPage.view-model";
-import { GlassSurface } from "../glass/GlassSurface";
+import { IconButton } from "../IconButton";
 
 const SPECTRUM_PLAYBACK_STATUS_POLL_MS = 250;
 
@@ -34,6 +34,8 @@ function SpectrumPlaybackPauseIcon({ replayKey }: { replayKey: string }) {
       width="18"
       height="18"
       viewBox="0 0 18 18"
+      aria-hidden="true"
+      focusable="false"
       className="absolute inset-0 block"
     >
       <g fill="currentColor">
@@ -79,6 +81,8 @@ function SpectrumPlaybackPlayIcon({ replayKey }: { replayKey: string }) {
       width="18"
       height="18"
       viewBox="0 0 18 18"
+      aria-hidden="true"
+      focusable="false"
       className="absolute inset-0 block"
     >
       <g fill="currentColor">
@@ -163,26 +167,23 @@ export function SpectrumPlaybackAction({
   }
 
   return (
-    <button
-      type="button"
-      aria-label={visualState.ariaLabel}
+    <IconButton
+      label={visualState.ariaLabel}
+      glass
       disabled={visualState.disabled}
       onClick={() => {
         void handlePlaybackAction();
       }}
       className={cn(
-        "group relative isolate inline-flex size-8 items-center justify-center rounded-[25px] p-2",
-        "text-[#737373] transition duration-300 [corner-shape:squircle_squircle_squircle_squircle]",
+        "group size-8 rounded-[25px] p-2",
+        "text-[#737373] duration-300 [corner-shape:squircle_squircle_squircle_squircle]",
         "hover:text-[#262626]",
         "dark:text-[#8a8a8a] dark:hover:text-[#d4d4d4]",
         visualState.disabled && "pointer-events-none",
         visualState.dimmed && "opacity-35",
       )}
     >
-      <GlassSurface variant="button" className="inset-0 z-0" />
-      <span className="relative z-10">
-        <SpectrumPlaybackIcon visualState={visualState} />
-      </span>
-    </button>
+      <SpectrumPlaybackIcon visualState={visualState} />
+    </IconButton>
   );
 }

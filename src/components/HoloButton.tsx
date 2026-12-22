@@ -367,6 +367,7 @@ export type HoloButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
   iconClassName?: string;
   label?: string;
   labelClassName?: string;
+  pressed?: boolean;
 };
 
 export function HoloButton({
@@ -377,8 +378,10 @@ export function HoloButton({
   iconClassName,
   label = "",
   labelClassName,
+  pressed,
   type = "button",
   "aria-label": ariaLabel,
+  "aria-pressed": ariaPressed,
   ...props
 }: HoloButtonProps) {
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -402,8 +405,10 @@ export function HoloButton({
       ref={buttonRef}
       type={type}
       aria-label={ariaLabel ?? (label || undefined)}
+      aria-pressed={pressed ?? ariaPressed}
       className={cn(
-        "group relative isolate inline-flex items-center justify-center overflow-hidden whitespace-nowrap select-none outline-none",
+        "group relative isolate inline-flex items-center justify-center overflow-hidden whitespace-nowrap select-none",
+        "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-900 dark:focus-visible:outline-neutral-100",
         "transform-[translateZ(0)] will-change-transform",
         className,
       )}

@@ -10,10 +10,24 @@ interface IconProps extends Omit<ComponentProps<typeof motion.svg>, "color"> {
   >;
 }
 
+export function getIconAccessibilityProps(
+  props: Pick<IconProps, "aria-hidden" | "aria-label" | "aria-labelledby" | "focusable">,
+) {
+  const hasAccessibleName = Boolean(props["aria-label"] || props["aria-labelledby"]);
+  return {
+    "aria-hidden": props["aria-hidden"] ?? (hasAccessibleName ? undefined : true),
+    focusable: props.focusable ?? (hasAccessibleName ? undefined : "false"),
+  };
+}
+
+function IconSvg(props: ComponentProps<typeof motion.svg>) {
+  return <motion.svg {...props} {...getIconAccessibilityProps(props)} />;
+}
+
 export const logos = {
   tauri({ color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         width="206"
         height="231"
         viewBox="0 0 206 231"
@@ -46,7 +60,7 @@ export const logos = {
           d="M38.4045 76.4519C47.3493 70.6709 57.2677 66.6712 67.6171 64.6132C65.2774 70.9669 64 77.8343 64 85.0001C64 87.1434 64.1143 89.26 64.3371 91.3442C60.0093 92.8732 55.8533 94.9092 51.9599 97.4256C42.4128 103.596 34.8505 112.392 30.1816 122.756C25.5126 133.12 23.9357 144.612 25.6403 155.851C27.3449 167.09 32.2584 177.598 39.7906 186.112C47.3227 194.626 57.153 200.784 68.1003 203.846C79.0476 206.907 90.6462 206.743 101.502 203.373C112.359 200.002 122.011 193.568 129.299 184.845C130.237 183.722 131.131 182.567 131.979 181.383C143.235 180.114 154.132 176.91 164.205 171.962C160.929 182.49 155.596 192.319 148.464 200.856C138.092 213.27 124.357 222.426 108.907 227.222C93.458 232.019 76.9524 232.253 61.3736 227.895C45.7948 223.538 31.8055 214.775 21.0867 202.659C10.3679 190.543 3.37557 175.59 0.949823 159.596C-1.47592 143.602 0.768139 127.248 7.41237 112.499C14.0566 97.7497 24.8183 85.2327 38.4045 76.4519ZM163.062 156.711L163.062 156.711C162.954 156.773 162.846 156.835 162.738 156.897C162.846 156.835 162.954 156.773 163.062 156.711Z"
           fill={color || "currentColor"}
         />
-      </motion.svg>
+      </IconSvg>
     );
   },
 };
@@ -59,7 +73,7 @@ export const icons = {
    */
   circleSterling({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 24}
         height={size || 24}
@@ -181,12 +195,12 @@ export const icons = {
             fill="none"
           />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   trashXmark({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -214,12 +228,12 @@ export const icons = {
           <path d="M2.75 4.75H15.25" />
           <path d="M6.75 4.75V2.75C6.75 2.2 7.198 1.75 7.75 1.75H10.25C10.802 1.75 11.25 2.2 11.25 2.75V4.75" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   clipboardLines({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -240,7 +254,7 @@ export const icons = {
           <path d="M6.5 10.5H11.5" />
           <path d="M6.5 13H9.75" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -250,7 +264,7 @@ export const icons = {
    */
   minus({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -267,7 +281,7 @@ export const icons = {
         >
           <line x1="3.25" y1="9" x2="14.75" y2="9" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -277,7 +291,7 @@ export const icons = {
    */
   check({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -294,12 +308,12 @@ export const icons = {
         >
           <path d="M2.75 9.25L6.75 14.25L15.25 3.75" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   arrowRotateAnticlockwise({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -314,7 +328,7 @@ export const icons = {
           />
           <path d="M2.287 7C1.918 7 1.597 6.72799 1.545 6.35299L1.137 3.408C1.08 2.997 1.36599 2.61899 1.77699 2.56199C2.18699 2.50199 2.566 2.79099 2.623 3.20199L2.928 5.40401L5.129 5.099C5.536 5.045 5.91801 5.329 5.97501 5.74C6.03201 6.15 5.745 6.529 5.334 6.586L2.39 6.99299C2.355 6.99699 2.321 7 2.286 7H2.287Z" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -324,7 +338,7 @@ export const icons = {
    */
   square({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -341,7 +355,7 @@ export const icons = {
         >
           <rect x="2.75" y="2.75" width="12.5" height="12.5" rx="2" ry="2" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -351,7 +365,7 @@ export const icons = {
    */
   stacksquare({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -374,12 +388,12 @@ export const icons = {
             strokeWidth="1.5"
           />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   wifi({ size, color, className, pathMotion, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -403,12 +417,12 @@ export const icons = {
             {...pathMotion}
           />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   wifiOff({ size, color, className, pathMotion, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -447,7 +461,7 @@ export const icons = {
             {...pathMotion}
           />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -457,7 +471,7 @@ export const icons = {
    */
   xmark({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -475,7 +489,7 @@ export const icons = {
           <line x1="14" y1="4" x2="4" y2="14" />
           <line x1="4" y1="4" x2="14" y2="14" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -485,7 +499,7 @@ export const icons = {
    */
   pin({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -510,7 +524,7 @@ export const icons = {
           <path d="M3.08099 14.919L6.40899 11.591" />
           <path d="M10.371 15.553C10.803 14.996 11.391 14.083 11.719 12.835C11.888 12.193 11.949 11.611 11.962 11.134L14.967 8.129C15.748 7.348 15.748 6.082 14.967 5.301L12.699 3.033C11.918 2.252 10.652 2.252 9.87101 3.033L6.86601 6.038C6.38801 6.051 5.80701 6.112 5.16501 6.281C3.91701 6.609 3.00401 7.197 2.44701 7.629L10.372 15.554L10.371 15.553Z" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -520,7 +534,7 @@ export const icons = {
    */
   lang({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -541,7 +555,7 @@ export const icons = {
           <path d="M9.25 15.75L12.25 7.75H12.75L15.75 15.75" />
           <path d="M10.188 13.25H14.813" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -551,7 +565,7 @@ export const icons = {
    */
   sliders({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -573,7 +587,7 @@ export const icons = {
           <line x1="16.25" y1="12.75" x2="9.25" y2="12.75" />
           <circle cx="7" cy="12.75" r="2.25" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -583,7 +597,7 @@ export const icons = {
    */
   sliders2({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -608,7 +622,7 @@ export const icons = {
           <circle cx="6.75" cy="3.75" r="1.75" />
           <circle cx="6.75" cy="14.25" r="1.75" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -618,7 +632,7 @@ export const icons = {
    */
   barsFilter({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -637,7 +651,7 @@ export const icons = {
           <line x1="2.75" y1="4.25" x2="15.25" y2="4.25" />
           <line x1="8" y1="13.75" x2="10" y2="13.75" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -647,7 +661,7 @@ export const icons = {
    */
   globe3({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -667,7 +681,7 @@ export const icons = {
           <line x1="2.29" y1="11.75" x2="15.71" y2="11.75" />
           <circle cx="9" cy="9" r="7.25" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -677,7 +691,7 @@ export const icons = {
    */
   cloudRefresh({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -696,7 +710,7 @@ export const icons = {
           <polyline points="9.25 13.75 11.75 13.75 11.75 11.25" />
           <path d="M11,16.387c-.501,.531-1.212,.863-2,.863-1.519,0-2.75-1.231-2.75-2.75s1.231-2.75,2.75-2.75c1.166,0,2.162,.726,2.563,1.75" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -706,7 +720,7 @@ export const icons = {
    */
   magnifier3({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -725,7 +739,7 @@ export const icons = {
           <circle cx="7.75" cy="7.75" r="5" />
           <path d="M7.75,5.25c1.381,0,2.5,1.119,2.5,2.5" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -735,7 +749,7 @@ export const icons = {
    */
   menuBars({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -757,7 +771,7 @@ export const icons = {
           <line x1="15.25" y1="14.25" x2="16.25" y2="14.25" />
           <line x1="1.75" y1="14.25" x2="12.25" y2="14.25" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -767,7 +781,7 @@ export const icons = {
    */
   tableCols2({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -785,7 +799,7 @@ export const icons = {
           <line x1="9" y1="2.75" x2="9" y2="15.25" />
           <rect x="2.75" y="2.75" width="12.5" height="12.5" rx="2" ry="2" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -795,7 +809,7 @@ export const icons = {
    */
   gridCircle({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -815,7 +829,7 @@ export const icons = {
           <circle cx="5" cy="13" r="2.5" />
           <circle cx="13" cy="13" r="2.5" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -825,7 +839,7 @@ export const icons = {
    */
   arrowDown({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -843,7 +857,7 @@ export const icons = {
           <line x1="9" y1="15.25" x2="9" y2="2.75" />
           <polyline points="13.25 11 9 15.25 4.75 11" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -853,7 +867,7 @@ export const icons = {
    */
   arrowRotateAnticlockwiseCheck({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -872,13 +886,13 @@ export const icons = {
             strokeWidth="0"
           />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
 
   autoDownload({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -900,7 +914,7 @@ export const icons = {
             strokeWidth="0"
           />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -910,7 +924,7 @@ export const icons = {
    */
   musicPlus({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -929,12 +943,12 @@ export const icons = {
             fillOpacity="0.4"
           />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   waveformLines({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -977,12 +991,12 @@ export const icons = {
             fillOpacity="0.4"
           />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   mediaPause({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -1003,12 +1017,12 @@ export const icons = {
             d="M11 3.75C11 2.78334 11.7839 2 12.75 2H14.25C15.2161 2 16 2.78334 16 3.75V14.25C16 15.2167 15.2161 16 14.25 16H12.75C11.7839 16 11 15.2167 11 14.25V3.75Z"
           />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   mediaPlay({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -1022,12 +1036,12 @@ export const icons = {
             fillOpacity="0.4"
           />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   suitHearts({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -1051,12 +1065,12 @@ export const icons = {
           />
           <path d="M9.00003 16.25C9.00003 13.575 13.476 9.01699 14.515 7.59599C15.554 6.17499 15.613 4.58999 14.245 3.40099C12.716 2.07199 10.157 2.83999 9.00003 5.11799C7.84303 2.83899 5.28503 2.07199 3.75503 3.40099C2.38703 4.58999 2.44503 6.17499 3.48503 7.59599C4.52503 9.01699 9.00003 13.574 9.00003 16.25Z" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   brush2({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 18}
         height={size || 18}
@@ -1082,12 +1096,12 @@ export const icons = {
           <path d="m10.5,6.25l.2795-2.6556c.1071-1.0175-.6014-2.0011-1.6208-2.0877-1.1436-.0972-2.0666.8671-1.9492,1.9821l.2906,2.7612-2.009.287c-.8828.1261-1.5755.8215-1.6981,1.7048l-.8848,6.3707c-.0835.6012.3835,1.1376.9905,1.1376h10.203c.607,0,1.074-.5364.9905-1.1376l-.8848-6.3707c-.1227-.8833-.8153-1.5786-1.6981-1.7048l-2.009-.287Z" />
           <line x1="14.25" y1="9.75" x2="3.75" y2="9.75" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   xmarksm({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 12}
         height={size || 12}
@@ -1105,12 +1119,12 @@ export const icons = {
             strokeWidth="0"
           />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   minussm({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 12}
         height={size || 12}
@@ -1127,7 +1141,7 @@ export const icons = {
         >
           <line x1="10.75" y1="6" x2="1.25" y2="6" />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
   /**
@@ -1137,7 +1151,7 @@ export const icons = {
    */
   caretMaximizeDiagonal2({ size, color, className, ...props }: IconProps) {
     return (
-      <motion.svg
+      <IconSvg
         xmlns="http://www.w3.org/2000/svg"
         width={size || 12}
         height={size || 12}
@@ -1155,7 +1169,7 @@ export const icons = {
             strokeWidth="0"
           />
         </g>
-      </motion.svg>
+      </IconSvg>
     );
   },
 };

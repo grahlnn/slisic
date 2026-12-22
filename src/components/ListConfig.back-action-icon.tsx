@@ -35,6 +35,8 @@ function BackActionCheckIcon({ replayKey }: { replayKey: string }) {
       width="18"
       height="18"
       viewBox="0 0 18 18"
+      aria-hidden="true"
+      focusable="false"
       className={cn("absolute inset-0 block", BACK_ACTION_ICON_TONE_CLASS_NAME)}
     >
       <motion.path
@@ -64,6 +66,8 @@ function BackActionArrowIcon({ replayKey }: { replayKey: string }) {
       width="18"
       height="18"
       viewBox="0 0 18 18"
+      aria-hidden="true"
+      focusable="false"
       className={cn("absolute inset-0 block rotate-90", BACK_ACTION_ICON_TONE_CLASS_NAME)}
     >
       <motion.line
@@ -113,7 +117,10 @@ function resolveBackActionProcessingCellOpacity(cellIndex: number, cycle: number
 
 function BackActionProcessingGrid({ flickerCycle }: { flickerCycle: number }) {
   return (
-    <div className="absolute inset-0 grid grid-cols-4 grid-rows-4 place-items-center p-[1px]">
+    <div
+      aria-hidden="true"
+      className="absolute inset-0 grid grid-cols-4 grid-rows-4 place-items-center p-[1px]"
+    >
       {BACK_ACTION_PROCESSING_GRID_CELLS.map((cell, index) => (
         <motion.span
           key={cell.key}

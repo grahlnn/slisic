@@ -1,5 +1,6 @@
 import { cn } from "@/lib/utils";
 import { icons } from "@/src/assets/icons";
+import { IconButton } from "@/src/components/IconButton";
 import { Window } from "@tauri-apps/api/window";
 import type React from "react";
 import { type PropsWithChildren, useEffect, useMemo, useState } from "react";
@@ -11,25 +12,26 @@ import { getWindowControlsPortal } from "./portal";
 const windowsControlsPortal = getWindowControlsPortal();
 
 interface WindowButtonProps extends PropsWithChildren {
+  label: string;
   className?: string;
   onClick?: () => void;
   icon: React.ReactNode;
 }
 
-function WindowButton({ className, onClick, icon }: WindowButtonProps) {
+function WindowButton({ label, className, onClick, icon }: WindowButtonProps) {
   return (
-    <div
+    <IconButton
+      label={label}
       className={cn([
-        "flex items-center justify-center",
-        "text-center",
+        "border-0 p-0 text-center text-[#090909] dark:text-[#f6f6f6]",
         "h-3 w-3 rounded-full bg-[#e5e5e5]/50 dark:bg-[#171717]/50",
-        "duration-300 transition",
+        "duration-300",
         className,
       ])}
       onClick={onClick}
     >
       {icon}
-    </div>
+    </IconButton>
   );
 }
 
@@ -48,7 +50,8 @@ function Core() {
     };
   }, [appWindow]);
 
-  const iconcn = "opacity-0 group-hover:opacity-60 transition-opacity duration-300 mx-auto my-auto";
+  const iconcn =
+    "opacity-0 group-hover:opacity-60 group-focus-within:opacity-60 transition-opacity duration-300 mx-auto my-auto";
   const iconsize = 8;
 
   return (
@@ -56,22 +59,25 @@ function Core() {
       className={cn([
         "group flex items-center h-8 mx-4 gap-2",
         isFullscreen && "opacity-0",
-        !windowFocused && "opacity-30 hover:opacity-100",
+        !windowFocused && "opacity-30 hover:opacity-100 focus-within:opacity-100",
         "transition-all duration-300",
       ])}
     >
       <WindowButton
-        className="group-hover:bg-[#ff5f57]"
+        label="Close"
+        className="group-hover:bg-[#ff5f57] group-focus-within:bg-[#ff5f57]"
         icon={<icons.xmarksm size={iconsize} className={iconcn} />}
         onClick={() => appWindow.close()}
       />
       <WindowButton
-        className="group-hover:bg-[#ffbc2e]"
+        label="Minimize"
+        className="group-hover:bg-[#ffbc2e] group-focus-within:bg-[#ffbc2e]"
         icon={<icons.minussm size={iconsize} className={iconcn} />}
         onClick={() => appWindow.minimize()}
       />
       <WindowButton
-        className="group-hover:bg-[#27c63f]"
+        label="Enter fullscreen"
+        className="group-hover:bg-[#27c63f] group-focus-within:bg-[#27c63f]"
         icon={<icons.caretMaximizeDiagonal2 size={iconsize} className={iconcn} />}
         onClick={() => {
           appWindow.setFullscreen(true);
