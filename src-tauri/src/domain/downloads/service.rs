@@ -37,7 +37,7 @@ use crate::domain::playlists::model::{Collection, Group};
 #[cfg(not(test))]
 use crate::utils::binaries::acquire_managed_binary_usage;
 #[cfg(not(test))]
-use crate::utils::binaries::{ManagedBinary, ensure_managed_binary};
+use crate::utils::binaries::{ManagedBinary, ensure_managed_binary_async};
 use anyhow::{Context, Result, anyhow, bail};
 use appdb::Id;
 #[cfg(not(test))]
@@ -894,8 +894,12 @@ pub async fn probe_download_root_title(url: String) -> Result<DownloadRootTitleE
     let parsed_url = parse_download_url(&url).map_err(anyhow::Error::msg)?;
     let normalized_url = normalize_url(&parsed_url)?;
     let trace = download_root_shell_probe_trace_sink(normalized_url.clone());
-    probe_download_root_title_with_client(normalized_url, resolve_title_probe_client()?, trace)
-        .await
+    probe_download_root_title_with_client(
+        normalized_url,
+        resolve_title_probe_client().await?,
+        trace,
+    )
+    .await
 }
 
 #[cfg(not(test))]
@@ -3795,10 +3799,11 @@ fn runtime() -> Result<&'static DownloadRuntime> {
 }
 
 #[cfg(not(test))]
-fn resolve_title_probe_client() -> Result<Arc<dyn YtDlpClient>> {
+async fn resolve_title_probe_client() -> Result<Arc<dyn YtDlpClient>> {
     let app = &runtime()?.app;
-    let ytdlp_path =
-        ensure_managed_binary(app, ManagedBinary::YtDlp).map_err(|error| anyhow!(error))?;
+    let ytdlp_path = ensure_managed_binary_async(app, ManagedBinary::YtDlp)
+        .await
+        .map_err(|error| anyhow!(error))?;
     let ffmpeg_dir = ytdlp_path
         .parent()
         .map(Path::to_path_buf)
@@ -3808,7 +3813,7 @@ fn resolve_title_probe_client() -> Result<Arc<dyn YtDlpClient>> {
 }
 
 #[cfg(test)]
-fn resolve_title_probe_client() -> Result<Arc<dyn YtDlpClient>> {
+async fn resolve_title_probe_client() -> Result<Arc<dyn YtDlpClient>> {
     bail!("test callers must inject a root title probe client")
 }
 
@@ -4101,9 +4106,10 @@ async fn completed_local_audio_duration_ms(
 }
 
 #[cfg(not(test))]
-fn build_client(app: &AppHandle, ffmpeg_path: &Path) -> Result<Arc<dyn YtDlpClient>> {
-    let ytdlp_path =
-        ensure_managed_binary(app, ManagedBinary::YtDlp).map_err(|error| anyhow!(error))?;
+async fn build_client(app: &AppHandle, ffmpeg_path: &Path) -> Result<Arc<dyn YtDlpClient>> {
+    let ytdlp_path = ensure_managed_binary_async(app, ManagedBinary::YtDlp)
+        .await
+        .map_err(|error| anyhow!(error))?;
     let ffmpeg_dir = ffmpeg_path
         .parent()
         .map(Path::to_path_buf)
@@ -4119,9 +4125,10 @@ async fn resolve_save_root(app: &AppHandle) -> Result<PathBuf> {
 
 #[cfg(not(test))]
 async fn resolve_execution_deps(app: &AppHandle) -> Result<DownloadExecutionDeps> {
-    let ffmpeg_path =
-        ensure_managed_binary(app, ManagedBinary::Ffmpeg).map_err(|error| anyhow!(error))?;
-    let client = build_client(app, &ffmpeg_path)?;
+    let ffmpeg_path = ensure_managed_binary_async(app, ManagedBinary::Ffmpeg)
+        .await
+        .map_err(|error| anyhow!(error))?;
+    let client = build_client(app, &ffmpeg_path).await?;
     Ok(DownloadExecutionDeps {
         client,
         ffmpeg_path,

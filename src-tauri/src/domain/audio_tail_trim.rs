@@ -15,8 +15,8 @@ use super::playlists::repo as playlists_repo;
 use super::playlists::repo::MusicEndTrim;
 #[cfg(not(test))]
 use crate::utils::binaries::{
-    ManagedBinary, acquire_managed_binary_usage, ensure_managed_binary,
-    wait_for_managed_binary_foreground_release,
+    ManagedBinary, acquire_managed_binary_usage, ensure_managed_binary_async,
+    wait_for_managed_binary_foreground_release_async,
 };
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -1744,7 +1744,8 @@ async fn process_audio_tail_trim_request(
         return Ok(());
     }
 
-    let ffmpeg_path = ensure_managed_binary(&runtime.app, ManagedBinary::Ffmpeg)
+    let ffmpeg_path = ensure_managed_binary_async(&runtime.app, ManagedBinary::Ffmpeg)
+        .await
         .map_err(|error| anyhow!(error))?;
     log::info!(
         target: AUDIO_TAIL_TRIM_LOG_TARGET,
@@ -2055,7 +2056,7 @@ async fn analyze_candidate_tail_signature(
 ) -> Result<TailEvidenceSignature> {
     let duration_ms = candidate.playable_duration_ms().min(TAIL_SEARCH_MS);
     let start_ms = candidate.end_ms.saturating_sub(duration_ms);
-    wait_for_managed_binary_foreground_release(ManagedBinary::Ffmpeg);
+    wait_for_managed_binary_foreground_release_async(ManagedBinary::Ffmpeg).await;
     let _guard = acquire_managed_binary_usage(ManagedBinary::Ffmpeg, "audio_tail_trim");
     task::spawn_blocking(move || {
         let mut request = ffplayr::AudioTailFingerprintAnalysisRequest::new(candidate.file_path);

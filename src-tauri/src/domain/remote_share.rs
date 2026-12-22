@@ -26,7 +26,7 @@ use crate::domain::remote_host_identity::RemoteHostIdentity;
 use ownership::*;
 
 use crate::domain::remote_p2p_transport::{RemoteIceServer, RemoteP2pSignal, RemoteP2pTransport};
-use crate::utils::binaries::{ManagedBinary, ensure_managed_binary};
+use crate::utils::binaries::{ManagedBinary, ensure_managed_binary_async};
 use anyhow::{Result, anyhow};
 use appdb::Store;
 use appdb::error::{DBError, classify_db_error};
