@@ -532,6 +532,10 @@ impl AudioTailTrimFocusMusic {
     fn matches_trim(&self, trim: &MusicEndTrim) -> bool {
         self.url == trim.url && self.start_ms == trim.start_ms && self.end_ms == trim.end_ms
     }
+
+    fn trim_key(&self) -> (String, u32, u32) {
+        (self.url.clone(), self.start_ms, self.end_ms)
+    }
 }
 
 fn candidate_from_music(music: &Music, collection_root: &Path) -> Option<AudioTailTrimCandidate> {
@@ -554,6 +558,35 @@ fn candidate_from_music(music: &Music, collection_root: &Path) -> Option<AudioTa
     })
 }
 
+fn detect_common_tail_evidence_from_matches(
+    pair_matches: &[PairTailMatch],
+    candidate_count: usize,
+) -> Option<CommonTailEvidence> {
+    if candidate_count < MIN_TAIL_SAMPLE_COUNT {
+        return None;
+    }
+
+    let dominant = select_dominant_tail_cluster(pair_matches, candidate_count)?;
+    if dominant.duration_ms < MIN_COMMON_TAIL_MS {
+        return None;
+    }
+    let attachments = build_tail_attachments(pair_matches, candidate_count, &dominant);
+    if attachments.len() < cluster_min_size(candidate_count) {
+        return None;
+    }
+
+    Some(CommonTailEvidence {
+        duration_ms: dominant.duration_ms,
+        support: dominant.members.len(),
+        density: dominant.density,
+        candidate_count,
+        similarity_threshold: TAIL_SIMILARITY_THRESHOLD,
+        members: dominant.members,
+        attached: attachments,
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn detect_common_tail_evidence(
     signatures: &[TailEvidenceSignature],
 ) -> Option<CommonTailEvidence> {
@@ -562,26 +595,22 @@ pub(crate) fn detect_common_tail_evidence(
     }
 
     let pair_matches = build_pair_tail_matches(signatures, TAIL_SIMILARITY_THRESHOLD);
-    let dominant = select_dominant_tail_cluster(&pair_matches, signatures.len())?;
-    if dominant.duration_ms < MIN_COMMON_TAIL_MS {
-        return None;
-    }
-    let attachments = build_tail_attachments(&pair_matches, signatures.len(), &dominant);
-    if attachments.len() < cluster_min_size(signatures.len()) {
-        return None;
-    }
+    detect_common_tail_evidence_from_matches(&pair_matches, signatures.len())
+}
 
-    Some(CommonTailEvidence {
-        duration_ms: dominant.duration_ms,
-        support: dominant.members.len(),
-        density: dominant.density,
-        candidate_count: signatures.len(),
-        similarity_threshold: TAIL_SIMILARITY_THRESHOLD,
-        members: dominant.members,
-        attached: attachments,
+fn resolve_audio_tail_trim_evidence_from_matches(
+    pair_matches: &[PairTailMatch],
+    candidate_count: usize,
+) -> Option<ResolvedAudioTailTrimEvidence> {
+    detect_common_tail_evidence_from_matches(pair_matches, candidate_count).map(|evidence| {
+        ResolvedAudioTailTrimEvidence {
+            evidence,
+            origin: AudioTailTrimEvidenceOrigin::FullCollection,
+        }
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn resolve_audio_tail_trim_evidence(
     signatures: &[TailEvidenceSignature],
 ) -> Option<ResolvedAudioTailTrimEvidence> {
@@ -685,19 +714,139 @@ fn refine_tail_cut_to_quiet_boundary(signature: &TailEvidenceSignature, coarse_c
     }
 }
 
-fn build_audio_tail_trim_focus_plan(
+fn build_audio_tail_trim_focus_plan_from_matches(
     candidates: &[AudioTailTrimCandidate],
     signatures: &[TailEvidenceSignature],
+    pair_matches: &[PairTailMatch],
     focus_music: Option<&AudioTailTrimFocusMusic>,
 ) -> Option<(ResolvedAudioTailTrimEvidence, Vec<MusicEndTrim>)> {
     let focus_music = focus_music?;
-    let resolved = resolve_audio_tail_trim_evidence(signatures)?;
+    let resolved = resolve_audio_tail_trim_evidence_from_matches(pair_matches, signatures.len())?;
     let plan = build_audio_tail_trim_plan(candidates, signatures, &resolved.evidence)
         .into_iter()
         .filter(|trim| focus_music.matches_trim(trim))
         .collect::<Vec<_>>();
 
     (!plan.is_empty()).then_some((resolved, plan))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn build_audio_tail_trim_focus_plan(
+    candidates: &[AudioTailTrimCandidate],
+    signatures: &[TailEvidenceSignature],
+    focus_music: Option<&AudioTailTrimFocusMusic>,
+) -> Option<(ResolvedAudioTailTrimEvidence, Vec<MusicEndTrim>)> {
+    let focus_music = focus_music?;
+    if signatures.len() < MIN_TAIL_SAMPLE_COUNT {
+        return None;
+    }
+    let pair_matches = build_pair_tail_matches(signatures, TAIL_SIMILARITY_THRESHOLD);
+    build_audio_tail_trim_focus_plan_from_matches(
+        candidates,
+        signatures,
+        &pair_matches,
+        Some(focus_music),
+    )
+}
+
+fn should_evaluate_audio_tail_trim_focus(
+    candidates: &[AudioTailTrimCandidate],
+    focus_music: Option<&AudioTailTrimFocusMusic>,
+    applied_trim_keys: &HashSet<(String, u32, u32)>,
+) -> bool {
+    let Some(focus_music) = focus_music else {
+        return false;
+    };
+    if applied_trim_keys.contains(&focus_music.trim_key()) {
+        return false;
+    }
+    candidates
+        .iter()
+        .any(|candidate| focus_music.matches_candidate(candidate))
+}
+
+fn clear_applied_absorbed_focus(
+    absorbed_focus: &mut Option<AudioTailTrimFocusMusic>,
+    applied_trim_keys: &HashSet<(String, u32, u32)>,
+) {
+    if absorbed_focus
+        .as_ref()
+        .is_some_and(|focus| applied_trim_keys.contains(&focus.trim_key()))
+    {
+        *absorbed_focus = None;
+    }
+}
+
+#[derive(Debug, Default)]
+struct IncrementalAudioTailTrimState {
+    candidates: Vec<AudioTailTrimCandidate>,
+    signatures: Vec<TailEvidenceSignature>,
+    pair_matches: Vec<PairTailMatch>,
+    #[cfg(test)]
+    suffix_match_calls: usize,
+    #[cfg(test)]
+    focus_clustering_calls: usize,
+}
+
+impl IncrementalAudioTailTrimState {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn push_candidate(
+        &mut self,
+        candidate: AudioTailTrimCandidate,
+        signature: TailEvidenceSignature,
+    ) {
+        let new_index = self.signatures.len();
+        self.candidates.push(candidate);
+        self.signatures.push(signature);
+        for prior_index in 0..new_index {
+            #[cfg(test)]
+            {
+                self.suffix_match_calls += 1;
+            }
+            let pair = suffix_match(
+                &self.signatures,
+                prior_index,
+                new_index,
+                TAIL_SIMILARITY_THRESHOLD,
+            );
+            if pair.duration_ms >= MIN_COMMON_TAIL_MS {
+                self.pair_matches.push(pair);
+            }
+        }
+    }
+
+    fn evaluate_focus_plan(
+        &mut self,
+        focus_music: Option<&AudioTailTrimFocusMusic>,
+        applied_trim_keys: &HashSet<(String, u32, u32)>,
+    ) -> Option<(ResolvedAudioTailTrimEvidence, Vec<MusicEndTrim>)> {
+        if self.signatures.len() < MIN_TAIL_SAMPLE_COUNT
+            || !should_evaluate_audio_tail_trim_focus(
+                &self.candidates,
+                focus_music,
+                applied_trim_keys,
+            )
+        {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            self.focus_clustering_calls += 1;
+        }
+        build_audio_tail_trim_focus_plan_from_matches(
+            &self.candidates,
+            &self.signatures,
+            &self.pair_matches,
+            focus_music,
+        )
+    }
+
+    fn resolve_final_evidence(&self) -> Option<ResolvedAudioTailTrimEvidence> {
+        resolve_audio_tail_trim_evidence_from_matches(&self.pair_matches, self.signatures.len())
+    }
 }
 
 fn merge_audio_tail_trim_request(
@@ -731,6 +880,7 @@ struct TailCluster {
     internal_edges: usize,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_pair_tail_matches(
     signatures: &[TailEvidenceSignature],
     threshold: f32,
@@ -906,13 +1056,20 @@ fn best_cluster_at_duration(
     candidate_count: usize,
     duration_ms: u32,
 ) -> Option<TailCluster> {
-    let edge_set = edge_set_at_duration(pair_matches, duration_ms);
-    let mut clusters = connected_components(candidate_count, &edge_set)
+    let adjacency = build_adjacency_at_duration(pair_matches, candidate_count, duration_ms);
+    let min_cluster_size = cluster_min_size(candidate_count);
+    let mut in_core = vec![false; candidate_count];
+    let mut degrees = vec![0_usize; candidate_count];
+    let mut clusters = connected_components(candidate_count, &adjacency)
         .into_iter()
-        .filter(|component| component.len() >= cluster_min_size(candidate_count))
+        .filter(|component| component.len() >= min_cluster_size)
         .filter_map(|component| {
-            let core = refine_dense_core(component, &edge_set);
-            build_dense_cluster(core, &edge_set, duration_ms, candidate_count)
+            let core = refine_dense_core(component, &adjacency, &mut in_core, &mut degrees);
+            let cluster = build_dense_cluster(&core, &degrees, duration_ms, candidate_count);
+            for &node in &core {
+                in_core[node] = false;
+            }
+            cluster
         })
         .collect::<Vec<_>>();
     clusters.sort_by(|left, right| {
@@ -930,35 +1087,43 @@ fn build_tail_attachments(
     candidate_count: usize,
     cluster: &TailCluster,
 ) -> Vec<TrackTailAttachment> {
-    let member_set = cluster.members.iter().copied().collect::<HashSet<_>>();
+    let mut is_member = vec![false; candidate_count];
+    for &member in &cluster.members {
+        if member < candidate_count {
+            is_member[member] = true;
+        }
+    }
     let min_link_count = ((cluster.members.len() as f32) * TAIL_ATTACHED_MIN_LINK_FRACTION)
         .ceil()
         .max(1.0) as usize;
+    let mut link_durations_by_node = vec![Vec::<u32>::new(); candidate_count];
+    for pair in pair_matches {
+        if pair.left_index >= candidate_count || pair.right_index >= candidate_count {
+            continue;
+        }
+        let left_is_member = is_member[pair.left_index];
+        let right_is_member = is_member[pair.right_index];
+        if left_is_member && !right_is_member {
+            link_durations_by_node[pair.right_index].push(pair.duration_ms);
+        } else if right_is_member && !left_is_member {
+            link_durations_by_node[pair.left_index].push(pair.duration_ms);
+        }
+    }
+
     let mut attachments = Vec::new();
     for index in 0..candidate_count {
-        let link_durations = pair_matches
-            .iter()
-            .filter_map(|pair| {
-                if pair.left_index == index && member_set.contains(&pair.right_index) {
-                    Some(pair.duration_ms)
-                } else if pair.right_index == index && member_set.contains(&pair.left_index) {
-                    Some(pair.duration_ms)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-        if member_set.contains(&index) {
+        if is_member[index] {
             attachments.push(TrackTailAttachment {
                 index,
                 duration_ms: cluster.duration_ms,
             });
             continue;
         }
+        let link_durations = &link_durations_by_node[index];
         if link_durations.is_empty() {
             continue;
         }
-        let attached_duration = quantile_u32(&link_durations, TAIL_ATTACHED_DURATION_QUANTILE);
+        let attached_duration = quantile_u32(link_durations, TAIL_ATTACHED_DURATION_QUANTILE);
         let links_at_duration = link_durations
             .iter()
             .filter(|duration| **duration >= attached_duration)
@@ -970,101 +1135,119 @@ fn build_tail_attachments(
             });
         }
     }
-    attachments.sort_by_key(|attachment| attachment.index);
     attachments
 }
 
-fn edge_set_at_duration(
+fn build_adjacency_at_duration(
     pair_matches: &[PairTailMatch],
+    candidate_count: usize,
     duration_ms: u32,
-) -> HashSet<(usize, usize)> {
-    pair_matches
-        .iter()
-        .filter(|pair| pair.duration_ms >= duration_ms)
-        .map(|pair| normalized_edge(pair.left_index, pair.right_index))
-        .collect()
+) -> Vec<Vec<usize>> {
+    let mut adjacency = vec![Vec::new(); candidate_count];
+    for pair in pair_matches {
+        if pair.duration_ms < duration_ms
+            || pair.left_index == pair.right_index
+            || pair.left_index >= candidate_count
+            || pair.right_index >= candidate_count
+        {
+            continue;
+        }
+        adjacency[pair.left_index].push(pair.right_index);
+        adjacency[pair.right_index].push(pair.left_index);
+    }
+    adjacency
 }
 
 fn connected_components(
     candidate_count: usize,
-    edges: &HashSet<(usize, usize)>,
+    adjacency: &[Vec<usize>],
 ) -> Vec<Vec<usize>> {
     let mut parent = (0..candidate_count).collect::<Vec<_>>();
-    for &(left, right) in edges {
-        union_parent(&mut parent, left, right);
+    for (left, neighbors) in adjacency.iter().enumerate() {
+        for &right in neighbors {
+            if left < right {
+                union_parent(&mut parent, left, right);
+            }
+        }
     }
     let mut components = Vec::<Vec<usize>>::new();
-    let mut roots = Vec::<usize>::new();
+    let mut root_to_component = vec![usize::MAX; candidate_count];
     for index in 0..candidate_count {
         let root = find_parent(&mut parent, index);
-        if let Some(position) = roots.iter().position(|existing| *existing == root) {
-            components[position].push(index);
+        let component_index = root_to_component[root];
+        if component_index != usize::MAX {
+            components[component_index].push(index);
         } else {
-            roots.push(root);
+            root_to_component[root] = components.len();
             components.push(vec![index]);
         }
     }
     components
 }
 
-fn refine_dense_core(component: Vec<usize>, edges: &HashSet<(usize, usize)>) -> Vec<usize> {
+fn refine_dense_core(
+    component: Vec<usize>,
+    adjacency: &[Vec<usize>],
+    in_core: &mut [bool],
+    degrees: &mut [usize],
+) -> Vec<usize> {
     let mut nodes = component;
-    let mut changed = true;
-    while changed && nodes.len() >= MIN_TAIL_SAMPLE_COUNT {
-        changed = false;
+    for &node in &nodes {
+        in_core[node] = true;
+        degrees[node] = adjacency[node].len();
+    }
+
+    let mut removed = Vec::new();
+    while nodes.len() >= MIN_TAIL_SAMPLE_COUNT {
         let min_degree = 2_usize.max(
             ((nodes.len().saturating_sub(1) as f32) * TAIL_CLUSTER_MIN_DEGREE_FRACTION).ceil()
                 as usize,
         );
-        let next = nodes
-            .iter()
-            .copied()
-            .filter(|node| {
-                nodes
-                    .iter()
-                    .filter(|other| **other != *node)
-                    .filter(|other| edges.contains(&normalized_edge(*node, **other)))
-                    .count()
-                    >= min_degree
-            })
-            .collect::<Vec<_>>();
-        if next.len() != nodes.len() {
-            nodes = next;
-            changed = true;
+        removed.clear();
+        nodes.retain(|&node| {
+            if degrees[node] < min_degree {
+                removed.push(node);
+                false
+            } else {
+                true
+            }
+        });
+        if removed.is_empty() {
+            break;
+        }
+        for &node in &removed {
+            in_core[node] = false;
+        }
+        for &node in &removed {
+            for &neighbor in &adjacency[node] {
+                if in_core[neighbor] {
+                    degrees[neighbor] -= 1;
+                }
+            }
         }
     }
     nodes
 }
 
 fn build_dense_cluster(
-    members: Vec<usize>,
-    edges: &HashSet<(usize, usize)>,
+    members: &[usize],
+    degrees: &[usize],
     duration_ms: u32,
     candidate_count: usize,
 ) -> Option<TailCluster> {
     if members.len() < cluster_min_size(candidate_count) {
         return None;
     }
-    let mut internal_edges = 0_usize;
-    for left_position in 0..members.len() {
-        for right_position in left_position + 1..members.len() {
-            if edges.contains(&normalized_edge(
-                members[left_position],
-                members[right_position],
-            )) {
-                internal_edges += 1;
-            }
-        }
-    }
+    let internal_edges = members.iter().map(|&node| degrees[node]).sum::<usize>() / 2;
     let possible_edges = members.len() * members.len().saturating_sub(1) / 2;
     let density = if possible_edges == 0 {
         0.0
     } else {
         internal_edges as f32 / possible_edges as f32
     };
-    (density >= TAIL_CLUSTER_MIN_DENSITY).then_some(TailCluster {
+    (density >= TAIL_CLUSTER_MIN_DENSITY).then(|| TailCluster {
         duration_ms,
-        members,
+        members: members.to_vec(),
         density,
         internal_edges,
     })
@@ -1075,14 +1258,6 @@ fn cluster_min_size(candidate_count: usize) -> usize {
         MIN_TAIL_SAMPLE_COUNT
     } else {
         TAIL_CLUSTER_BASE_MIN_SIZE
-    }
-}
-
-fn normalized_edge(left: usize, right: usize) -> (usize, usize) {
-    if left <= right {
-        (left, right)
-    } else {
-        (right, left)
     }
 }
 
@@ -1697,10 +1872,15 @@ async fn process_audio_tail_trim_request(
         ));
     };
 
-    let mut candidates = collect_audio_tail_trim_candidates(&collection, &request.save_root)
-        .into_iter()
-        .filter(|candidate| candidate.file_path.is_file())
-        .collect::<Vec<_>>();
+    let raw_candidates = collect_audio_tail_trim_candidates(&collection, &request.save_root);
+    let mut candidates = task::spawn_blocking(move || {
+        raw_candidates
+            .into_iter()
+            .filter(|candidate| candidate.file_path.is_file())
+            .collect::<Vec<_>>()
+    })
+    .await
+    .context("audio tail trim candidate file check task failed")?;
     let raw_candidate_count = candidates.len();
     let Some(scope) =
         select_audio_tail_trim_scope(&collection, candidates, request.scope_group_url.as_deref())
@@ -1753,8 +1933,7 @@ async fn process_audio_tail_trim_request(
         candidates.len()
     );
 
-    let mut all_candidates = Vec::new();
-    let mut all_signatures = Vec::new();
+    let mut state = IncrementalAudioTailTrimState::new();
     let mut applied_trim_keys = HashSet::new();
     let mut absorbed_focus = None::<AudioTailTrimFocusMusic>;
     while !candidates.is_empty() {
@@ -1793,18 +1972,29 @@ async fn process_audio_tail_trim_request(
             }
         };
 
-        all_candidates.push(candidate);
-        all_signatures.push(signature);
+        let focus_snapshot = active_focus_snapshot.clone();
+        let focus_already_applied = focus_snapshot
+            .as_ref()
+            .is_some_and(|focus| applied_trim_keys.contains(&focus.trim_key()));
+        let applied_keys_for_focus = if focus_snapshot.is_some() && !focus_already_applied {
+            applied_trim_keys.clone()
+        } else {
+            HashSet::new()
+        };
+        let (next_state, focus_result) = task::spawn_blocking(move || {
+            state.push_candidate(candidate, signature);
+            let focus_result = if focus_already_applied {
+                None
+            } else {
+                state.evaluate_focus_plan(focus_snapshot.as_ref(), &applied_keys_for_focus)
+            };
+            (state, focus_result)
+        })
+        .await
+        .context("audio tail trim incremental matching task failed")?;
+        state = next_state;
 
-        if all_signatures.len() < MIN_TAIL_SAMPLE_COUNT {
-            continue;
-        }
-
-        let Some((resolved, focus_plan)) = build_audio_tail_trim_focus_plan(
-            &all_candidates,
-            &all_signatures,
-            active_focus_snapshot.as_ref(),
-        ) else {
+        let Some((resolved, focus_plan)) = focus_result else {
             continue;
         };
         let focus_plan = filter_unapplied_audio_tail_trim_plan(focus_plan, &applied_trim_keys);
@@ -1830,26 +2020,44 @@ async fn process_audio_tail_trim_request(
             )
             .await?;
             applied_trim_keys.extend(focus_plan.iter().map(audio_tail_trim_key));
+            clear_applied_absorbed_focus(&mut absorbed_focus, &applied_trim_keys);
         }
     }
 
-    if all_signatures.len() < MIN_TAIL_SAMPLE_COUNT {
+    let analyzed_count = state.signatures.len();
+    let candidate_count = state.candidates.len();
+    if analyzed_count < MIN_TAIL_SAMPLE_COUNT {
         return Err(anyhow!(
             "audio tail trim analyzed too few candidates: collection={} analyzed={} required={}",
             collection.url,
-            all_signatures.len(),
+            analyzed_count,
             MIN_TAIL_SAMPLE_COUNT
         ));
     }
 
-    let Some(resolved_evidence) = resolve_audio_tail_trim_evidence(&all_signatures) else {
+    let final_result = task::spawn_blocking(move || {
+        let resolved_evidence = state.resolve_final_evidence()?;
+        let plan = filter_unapplied_audio_tail_trim_plan(
+            build_audio_tail_trim_plan(
+                &state.candidates,
+                &state.signatures,
+                &resolved_evidence.evidence,
+            ),
+            &applied_trim_keys,
+        );
+        Some((resolved_evidence, plan))
+    })
+    .await
+    .context("audio tail trim final resolution task failed")?;
+
+    let Some((resolved_evidence, plan)) = final_result else {
         log::info!(
             target: AUDIO_TAIL_TRIM_LOG_TARGET,
             "audio_tail_trim_skipped source={} reason=no_common_tail collection=\"{}\" analyzed_candidates={} candidates={}",
             source.as_str(),
             collection.url,
-            all_signatures.len(),
-            all_candidates.len()
+            analyzed_count,
+            candidate_count
         );
         return Ok(());
     };
@@ -1868,10 +2076,6 @@ async fn process_audio_tail_trim_request(
         evidence.similarity_threshold
     );
 
-    let plan = filter_unapplied_audio_tail_trim_plan(
-        build_audio_tail_trim_plan(&all_candidates, &all_signatures, &evidence),
-        &applied_trim_keys,
-    );
     if plan.is_empty() {
         log::info!(
             target: AUDIO_TAIL_TRIM_LOG_TARGET,
