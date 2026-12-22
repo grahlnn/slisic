@@ -1,5 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
+import { useMotionPreference } from "./motionPreference";
 import { type GhostFrame } from "./ListConfig.ghost-geometry";
 import {
   applyGhostPaintBox,
@@ -83,6 +84,7 @@ function createGhostAnimation(args: {
   cloneContentNode: HTMLDivElement;
   cloneNode: HTMLDivElement;
   onSample?: (sample: GhostMotionSample) => void;
+  reducedMotion: boolean;
   sourceAngle: number;
   sourceFrame: GhostFrame;
   sourceTransformOrigin: { x: number; y: number };
@@ -99,8 +101,7 @@ function createGhostAnimation(args: {
     targetFrame: args.targetFrame,
     targetTransformOrigin: args.targetTransformOrigin,
   });
-  const prefersReducedMotion =
-    ownerWindow?.matchMedia("(prefers-reduced-motion: reduce)").matches ?? false;
+  const prefersReducedMotion = args.reducedMotion;
   const duration = prefersReducedMotion ? 1 : GHOST_MOTION_DURATION;
   let frameId: number | null = null;
   let isRunning = false;
@@ -196,10 +197,11 @@ function createGhostAnimation(args: {
 
 function scheduleGhostAnimationPlayback(args: {
   ghostTransition: ListConfigGhostTransition;
+  reducedMotion: boolean;
   targetNode: HTMLDivElement;
   onFinish: () => void;
 }) {
-  const { ghostTransition, targetNode } = args;
+  const { ghostTransition, reducedMotion, targetNode } = args;
   const targetPose = resolveGhostNodePose(targetNode);
   applyGhostPaintBox({
     cloneContentNode: ghostTransition.cloneContentNode,
@@ -220,6 +222,7 @@ function scheduleGhostAnimationPlayback(args: {
     onSample(sample) {
       surfaceTransition?.setProgress(sample.state.progress);
     },
+    reducedMotion,
     sourceAngle: ghostTransition.sourceAngle,
     sourceFrame: ghostTransition.sourceFrame,
     sourceTransformOrigin: ghostTransition.sourceTransformOrigin,
@@ -304,6 +307,7 @@ function scheduleGhostAnimationPlayback(args: {
 }
 
 export function useListConfigGhostTransition() {
+  const { reducedMotion } = useMotionPreference();
   const [activeTransition, setActiveTransition] = useState<{
     layoutId: string;
     targetOwnerId: string;
@@ -350,6 +354,7 @@ export function useListConfigGhostTransition() {
 
     const playbackCleanup = scheduleGhostAnimationPlayback({
       ghostTransition,
+      reducedMotion,
       targetNode,
       onFinish: () => {
         if (ghostPlaybackCleanupRef.current === playbackCleanup) {
@@ -369,7 +374,7 @@ export function useListConfigGhostTransition() {
       },
     });
     ghostPlaybackCleanupRef.current = playbackCleanup;
-  }, []);
+  }, [reducedMotion]);
 
   const scheduleGhostPlaybackAttempt = useCallback(() => {
     if (isGhostPlaybackAttemptQueuedRef.current) {

@@ -20,6 +20,7 @@ import {
   collectionTitleTextStaticClassName,
   useCollectionTitleColor,
 } from "./collectionTitle";
+import { useMotionPreference } from "./motionPreference";
 import { recordTrace } from "@/src/debug/trace";
 
 const EMPTY_TITLE_METRIC_ANCHOR = "A";
@@ -114,8 +115,9 @@ export function resolveEditableTitleCursorShouldBlink(args: {
   cursorVisible: boolean;
   isFocused: boolean;
   isNewTitle: boolean;
+  reducedMotion?: boolean;
 }) {
-  return !args.isNewTitle && args.cursorVisible && args.isFocused;
+  return !args.reducedMotion && !args.isNewTitle && args.cursorVisible && args.isFocused;
 }
 
 export function resolveEditableTitleCursorOpacityAnimation(args: {
@@ -442,6 +444,7 @@ export const EditableTitle = forwardRef<EditableTitleHandle, EditableTitleProps>
       motion: "instant",
       ready: false,
     });
+    const { reducedMotion } = useMotionPreference();
     const [cursorBlinkEpoch, setCursorBlinkEpoch] = useState(0);
     const [isFocused, setIsFocused] = useState(false);
     const [isAutoWriting, setIsAutoWriting] = useState(false);
@@ -473,6 +476,7 @@ export const EditableTitle = forwardRef<EditableTitleHandle, EditableTitleProps>
       cursorVisible,
       isFocused,
       isNewTitle,
+      reducedMotion,
     });
     const cursorOpacityAnimation = resolveEditableTitleCursorOpacityAnimation({
       cursorShouldBlink,
@@ -565,6 +569,8 @@ export const EditableTitle = forwardRef<EditableTitleHandle, EditableTitleProps>
             times: [0, 0.48, 0.5, 0.98, 1],
           },
         });
+      } else if (reducedMotion) {
+        cursorOpacityControls.set({ opacity: cursorOpacityAnimation });
       } else {
         void cursorOpacityControls.start({
           opacity: cursorOpacityAnimation,
@@ -583,6 +589,7 @@ export const EditableTitle = forwardRef<EditableTitleHandle, EditableTitleProps>
       cursorOpacityTransition,
       cursorShouldBlink,
       customCursorUsesMotionOpacity,
+      reducedMotion,
     ]);
 
     useLayoutEffect(() => {

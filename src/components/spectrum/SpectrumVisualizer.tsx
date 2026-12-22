@@ -14,6 +14,7 @@ import { motion } from "motion/react";
 import { cn, os } from "@/lib/utils";
 import { crab, type HardwareHorizontalWheelEvent, type PlaybackStatusPayload } from "@/src/cmd";
 import { usePrefersDarkColorScheme } from "../colorScheme";
+import { useMotionPreference } from "../motionPreference";
 import {
   createPlaceholderWaveformSummary,
   createWaveformRenderDataStore,
@@ -187,6 +188,18 @@ void main() {
 
 export function resolveWaveformCanvasColor(args: { prefersDarkColorScheme: boolean }) {
   return args.prefersDarkColorScheme ? WAVEFORM_CANVAS_COLOR.dark : WAVEFORM_CANVAS_COLOR.light;
+}
+
+export function resolveWaveformLoadingShaderTime(args: {
+  nowMs: number;
+  reducedMotion?: boolean;
+  startTimeMs: number;
+}) {
+  if (args.reducedMotion) {
+    return 0;
+  }
+
+  return (args.nowMs - args.startTimeMs) / 1000;
 }
 
 export function resolveWaveformLoadingGridSize(args: {
@@ -1028,6 +1041,7 @@ function useWaveformLoadingRenderer(args: {
   canvasRef: RefObject<HTMLCanvasElement | null>;
   color: string;
   gridSize: WaveformLoadingGridSize;
+  reducedMotion: boolean;
   visible: boolean;
 }) {
   const latestArgsRef = useRef(args);
@@ -1059,12 +1073,27 @@ function useWaveformLoadingRenderer(args: {
       return undefined;
     }
 
+    stopWaveformLoadingRenderer(renderer);
     renderer.startTimeMs = readPerformanceNow(ownerWindow);
+
+    if (args.reducedMotion) {
+      drawWaveformLoadingRenderer({
+        canvas,
+        color: args.color,
+        gridSize: args.gridSize,
+        nowMs: renderer.startTimeMs,
+        reducedMotion: true,
+        renderer,
+      });
+      return () => {
+        stopWaveformLoadingRenderer(renderer);
+      };
+    }
 
     const render = () => {
       const latest = latestArgsRef.current;
       const currentCanvas = latest.canvasRef.current;
-      if (!latest.visible || !currentCanvas) {
+      if (!latest.visible || !currentCanvas || latest.reducedMotion) {
         stopWaveformLoadingRenderer(renderer);
         return;
       }
@@ -1074,6 +1103,7 @@ function useWaveformLoadingRenderer(args: {
         color: latest.color,
         gridSize: latest.gridSize,
         nowMs: readPerformanceNow(ownerWindow),
+        reducedMotion: false,
         renderer,
       });
       renderer.animationOwnerWindow = ownerWindow;
@@ -1085,7 +1115,7 @@ function useWaveformLoadingRenderer(args: {
     return () => {
       stopWaveformLoadingRenderer(renderer);
     };
-  }, [args.canvasRef, args.gridSize, args.visible]);
+  }, [args.canvasRef, args.color, args.gridSize, args.reducedMotion, args.visible]);
 
   useEffect(
     () => () => {
@@ -1387,6 +1417,7 @@ function TrackSpectrumSession(props: TrackSpectrumProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loadingCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const prefersDarkColorScheme = usePrefersDarkColorScheme();
+  const { reducedMotion } = useMotionPreference();
   const waveformCanvasColor = resolveWaveformCanvasColor({ prefersDarkColorScheme });
   const placeholderSummary = useMemo(() => createPlaceholderWaveformSummary(), []);
   const waveformState = useTrackWaveformSummary({
@@ -1573,6 +1604,7 @@ function TrackSpectrumSession(props: TrackSpectrumProps) {
     canvasRef: loadingCanvasRef,
     color: waveformCanvasColor,
     gridSize: loadingGridSize,
+    reducedMotion,
     visible: sessionFrame.isLoading,
   });
 
@@ -2223,6 +2255,7 @@ function drawWaveformLoadingRenderer(args: {
   color: string;
   gridSize: WaveformLoadingGridSize;
   nowMs: number;
+  reducedMotion?: boolean;
   renderer: WaveformLoadingRenderer;
 }) {
   const renderer = args.renderer;
@@ -2251,7 +2284,14 @@ function drawWaveformLoadingRenderer(args: {
     Math.max(1, args.gridSize.columns),
     Math.max(1, args.gridSize.rows),
   );
-  gl.uniform1f(renderer.timeUniform, (args.nowMs - renderer.startTimeMs) / 1000);
+  gl.uniform1f(
+    renderer.timeUniform,
+    resolveWaveformLoadingShaderTime({
+      nowMs: args.nowMs,
+      reducedMotion: args.reducedMotion,
+      startTimeMs: renderer.startTimeMs,
+    }),
+  );
   gl.uniform3f(renderer.colorUniform, color[0], color[1], color[2]);
   gl.clearColor(0, 0, 0, 0);
   gl.clear(gl.COLOR_BUFFER_BIT);
