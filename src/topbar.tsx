@@ -74,20 +74,25 @@ const CtrlButton = memo(function CtrlButtonComp({
   const isVisible = useIsBarVisible();
   return (
     <div data-tauri-drag-region={!isVisible}>
-      <div
+      <button
+        type="button"
         className={cn([
-          "rounded-md cursor-default h-8 flex items-center justify-center",
+          "rounded-md border-0 bg-transparent cursor-default h-8 flex items-center justify-center",
           p || "p-2",
           o || "opacity-60",
-          "hover:bg-black/5 dark:hover:bg-white/5 hover:opacity-100 ",
+          "hover:bg-black/5 dark:hover:bg-white/5 hover:opacity-100",
+          "focus-visible:bg-black/5 dark:focus-visible:bg-white/5 focus-visible:opacity-100",
+          "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
           "transition duration-300 ease-in-out",
           !isVisible && "opacity-0 pointer-events-none",
           className,
         ])}
         aria-label={label}
+        aria-hidden={!isVisible || undefined}
+        tabIndex={isVisible ? undefined : -1}
         onClick={onClick}
       >
-        <div className={cn(["flex items-center gap-1"])}>
+        <span className={cn(["flex items-center gap-1"])}>
           <span style={{ transform: "translateZ(0)" }}>{icon}</span>
           {/* <motion.span
             className={cn(["text-xs trim-cap overflow-hidden", !isHovered && "w-0"])}
@@ -95,8 +100,8 @@ const CtrlButton = memo(function CtrlButtonComp({
           >
             {label}
           </motion.span> */}
-        </div>
-      </div>
+        </span>
+      </button>
     </div>
   );
 });
