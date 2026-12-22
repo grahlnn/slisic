@@ -820,11 +820,7 @@ pub async fn submit_youtube_cookies_and_resume_download_task(
     path: PathBuf,
 ) -> Result<DownloadTask> {
     let normalized = normalize_youtube_cookies_text(&cookies)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    std::fs::write(&path, normalized)
+    crate::utils::file::write_owner_only_file(&path, normalized)
         .with_context(|| format!("failed to write YouTube cookies to {}", path.display()))?;
 
     let resumed = resume_all_youtube_credential_blocked_tasks().await?;

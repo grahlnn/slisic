@@ -4253,6 +4253,152 @@ fn submitting_youtube_cookies_resumes_all_credential_blocked_tasks() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn submitting_youtube_cookies_enforces_owner_only_unix_permissions_on_create_and_overwrite() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = acquire_db_test_lock();
+
+    run_async(async {
+        ensure_db().await;
+
+        let mut task = DownloadTask::new(
+            "credential-perm-task".to_string(),
+            "https://www.youtube.com/playlist?list=perm".to_string(),
+            DownloadTrigger::Manual,
+        );
+        task.status = DownloadTaskStatus::AwaitingCredentials;
+        save_task(task)
+            .await
+            .expect("awaiting credentials task should save");
+
+        let root = temp_test_dir();
+        let credentials_dir = root.join("credentials");
+        let cookies_path = credentials_dir.join("youtube.cookies.txt");
+
+        submit_youtube_cookies_and_resume_download_task(
+            "credential-perm-task".to_string(),
+            ".youtube.com\tTRUE\t/\tTRUE\t1893456000\tSID\tfirst".to_string(),
+            cookies_path.clone(),
+        )
+        .await
+        .expect("initial cookie submission should succeed");
+
+        assert_eq!(
+            std::fs::symlink_metadata(&credentials_dir)
+                .expect("credentials directory metadata should be readable")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&cookies_path)
+                .expect("cookie file metadata should be readable")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        std::fs::set_permissions(&credentials_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("credentials dir mode should widen for overwrite test");
+        std::fs::set_permissions(&cookies_path, std::fs::Permissions::from_mode(0o644))
+            .expect("cookie file mode should widen for overwrite test");
+
+        submit_youtube_cookies_and_resume_download_task(
+            "credential-perm-task".to_string(),
+            ".youtube.com\tTRUE\t/\tTRUE\t1893456000\tSID\tsecond".to_string(),
+            cookies_path.clone(),
+        )
+        .await
+        .expect("overwriting existing cookie file should succeed");
+
+        assert_eq!(
+            std::fs::symlink_metadata(&credentials_dir)
+                .expect("tightened credentials dir metadata should be readable")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&cookies_path)
+                .expect("tightened cookie file metadata should be readable")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(
+            std::fs::read_to_string(&cookies_path)
+                .expect("overwritten cookie file should be readable")
+                .contains("second")
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+        reset_db();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn submitting_youtube_cookies_rejects_symlink_cookie_path() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let _guard = acquire_db_test_lock();
+
+    run_async(async {
+        ensure_db().await;
+
+        let mut task = DownloadTask::new(
+            "credential-symlink-task".to_string(),
+            "https://www.youtube.com/playlist?list=symlink".to_string(),
+            DownloadTrigger::Manual,
+        );
+        task.status = DownloadTaskStatus::AwaitingCredentials;
+        save_task(task)
+            .await
+            .expect("awaiting credentials task should save");
+
+        let root = temp_test_dir();
+        let outside_target = root.join("outside.txt");
+        let credentials_dir = root.join("credentials");
+        std::fs::create_dir_all(&credentials_dir).expect("credentials dir should be created");
+        std::fs::write(&outside_target, "keep-me").expect("outside target should be written");
+        std::fs::set_permissions(&outside_target, std::fs::Permissions::from_mode(0o644))
+            .expect("outside target permissions should be set");
+
+        let cookies_path = credentials_dir.join("youtube.cookies.txt");
+        symlink(&outside_target, &cookies_path).expect("cookie symlink should be created");
+
+        let result = submit_youtube_cookies_and_resume_download_task(
+            "credential-symlink-task".to_string(),
+            ".youtube.com\tTRUE\t/\tTRUE\t1893456000\tSID\tsecret".to_string(),
+            cookies_path,
+        )
+        .await;
+
+        assert!(result.is_err(), "symlink cookie path should be rejected");
+        assert_eq!(
+            std::fs::read_to_string(&outside_target).expect("outside target should be unchanged"),
+            "keep-me"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&outside_target)
+                .expect("outside target metadata should be readable")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+        reset_db();
+    });
+}
+
 #[test]
 fn save_task_retries_surrealdb_failed_transaction_wrappers() {
     let error =
