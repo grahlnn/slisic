@@ -235,6 +235,41 @@ describe("playItem", () => {
     );
   });
 
+  test("reveals playback icons on keyboard focus even when pointer is outside the window", () => {
+    assert.equal(
+      shouldShowPlaybackIconLayer({
+        hasLayerBox: true,
+        isKeyboardFocusActive: true,
+        isWindowPointerInside: false,
+        showPlaybackIcons: true,
+        torphStage: "idle",
+      }),
+      true,
+    );
+    assert.equal(
+      shouldShowPlaybackIconLayer({
+        hasLayerBox: true,
+        isDismissed: true,
+        isKeyboardFocusActive: true,
+        isWindowPointerInside: false,
+        showPlaybackIcons: true,
+        torphStage: "idle",
+      }),
+      false,
+    );
+    assert.equal(
+      shouldShowPlaybackIconLayer({
+        hasLayerBox: true,
+        isKeyboardFocusActive: true,
+        isPlaybackPreparing: true,
+        isWindowPointerInside: false,
+        showPlaybackIcons: true,
+        torphStage: "idle",
+      }),
+      false,
+    );
+  });
+
   test("uses one text metric class for both the wrapper and Torph root", () => {
     const className = resolvePlayItemTextMetricClassName(collectionTitleTextRetainHoverClassName);
 

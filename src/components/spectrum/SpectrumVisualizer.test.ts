@@ -20,6 +20,7 @@ import {
   resolveWaveformCanvasColor,
   resolveWaveformLoadingColorChannels,
   resolveWaveformLoadingGridSize,
+  resolveWaveformLoadingShaderTime,
   resolveWaveformDataPlan,
   resolveWaveformDataPlanScopedRequests,
   resolveWaveformDataTileIndexes,
@@ -93,6 +94,25 @@ describe("SpectrumVisualizer stable domains", () => {
       columns: 20,
       rows: 9,
     });
+  });
+
+  test("freezes loading shader time at zero when reduced motion is active", () => {
+    assert.equal(
+      resolveWaveformLoadingShaderTime({
+        nowMs: 2_500,
+        reducedMotion: false,
+        startTimeMs: 1_000,
+      }),
+      1.5,
+    );
+    assert.equal(
+      resolveWaveformLoadingShaderTime({
+        nowMs: 2_500,
+        reducedMotion: true,
+        startTimeMs: 1_000,
+      }),
+      0,
+    );
   });
 
   test("projects loading shader color from the canvas color input", () => {

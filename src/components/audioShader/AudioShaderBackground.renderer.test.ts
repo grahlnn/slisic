@@ -461,4 +461,36 @@ describe("AudioShaderRenderer lifecycle", () => {
 
     unsubscribe();
   });
+
+  test("draws static frames without scheduling rAF or reading layout during resize when reducedMotion is enabled", () => {
+    const env = installMockBrowserEnvironment();
+    activeCleanup = env.restore;
+
+    let reducedMotion = true;
+    const renderer = new AudioShaderRenderer(
+      env.canvas,
+      () => createFrame({ reactiveAudioActive: true, instantEnergy: 0.9 }),
+      () => "dark",
+      () => reducedMotion,
+    );
+
+    assert.equal(env.pendingRafCount, 0, "reducedMotion must not schedule requestAnimationFrame");
+    assert.equal(env.drawArraysCount, 1, "reducedMotion draws an initial static frame");
+
+    env.resetRectReadCount();
+    env.triggerResize(960, 540);
+    assert.equal(env.rectReadCount, 0, "resize in reducedMotion uses contentRect without layout");
+    assert.equal(env.pendingRafCount, 0);
+    assert.equal(env.drawArraysCount, 2, "resize in reducedMotion repaints static frame");
+
+    renderer.renderStaticFrame();
+    assert.equal(env.pendingRafCount, 0);
+    assert.equal(env.drawArraysCount, 3, "theme static frame repaints without rAF");
+
+    reducedMotion = false;
+    renderer.syncMotionPreference(false);
+    assert.equal(env.pendingRafCount, 1, "disabling reducedMotion resumes on-demand animation");
+
+    renderer.destroy();
+  });
 });

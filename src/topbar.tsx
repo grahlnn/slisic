@@ -11,6 +11,7 @@ import { showSimulatedUpdateReady } from "./flow/updater";
 import { useIsBarVisible } from "./flow/barVisible";
 import { useIsWindowFocus } from "./flow/windowFocus";
 import { GlassSurface } from "./components/glass/GlassSurface";
+import { useMotionPreference } from "./components/motionPreference";
 import { remoteShareCodeFeedback } from "./remoteShareCodeFeedback";
 
 interface CtrlButtonProps extends PropsWithChildren {
@@ -74,20 +75,25 @@ const CtrlButton = memo(function CtrlButtonComp({
   const isVisible = useIsBarVisible();
   return (
     <div data-tauri-drag-region={!isVisible}>
-      <div
+      <button
+        type="button"
         className={cn([
-          "rounded-md cursor-default h-8 flex items-center justify-center",
+          "rounded-md border-0 bg-transparent cursor-default h-8 flex items-center justify-center",
           p || "p-2",
           o || "opacity-60",
-          "hover:bg-black/5 dark:hover:bg-white/5 hover:opacity-100 ",
+          "hover:bg-black/5 dark:hover:bg-white/5 hover:opacity-100",
+          "focus-visible:bg-black/5 dark:focus-visible:bg-white/5 focus-visible:opacity-100",
+          "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
           "transition duration-300 ease-in-out",
           !isVisible && "opacity-0 pointer-events-none",
           className,
         ])}
         aria-label={label}
+        aria-hidden={!isVisible || undefined}
+        tabIndex={isVisible ? undefined : -1}
         onClick={onClick}
       >
-        <div className={cn(["flex items-center gap-1"])}>
+        <span className={cn(["flex items-center gap-1"])}>
           <span style={{ transform: "translateZ(0)" }}>{icon}</span>
           {/* <motion.span
             className={cn(["text-xs trim-cap overflow-hidden", !isHovered && "w-0"])}
@@ -95,8 +101,8 @@ const CtrlButton = memo(function CtrlButtonComp({
           >
             {label}
           </motion.span> */}
-        </div>
-      </div>
+        </span>
+      </button>
     </div>
   );
 });
@@ -202,6 +208,7 @@ const RemoteShareControl = memo(function RemoteShareControlComponent() {
         className={cn([
           "group/remote-share rounded-md cursor-default h-8 flex items-center justify-center overflow-hidden",
           "opacity-70 hover:bg-black/5 dark:hover:bg-white/5 hover:opacity-100",
+          "focus-within:bg-black/5 dark:focus-within:bg-white/5 focus-within:opacity-100",
           "transition duration-300 ease-in-out",
           !isVisible && "opacity-0 pointer-events-none",
         ])}
@@ -211,7 +218,7 @@ const RemoteShareControl = memo(function RemoteShareControlComponent() {
       >
         <button
           type="button"
-          className="flex size-8 shrink-0 items-center justify-center rounded-md"
+          className="focus-ring-inset flex size-8 shrink-0 items-center justify-center rounded-md"
           aria-label={status.enabled ? "Disable remote share" : "Enable remote share"}
           onClick={() => void toggleEnabled()}
         >
@@ -230,7 +237,7 @@ const RemoteShareControl = memo(function RemoteShareControlComponent() {
         >
           <input
             className={cn([
-              "h-8 w-18 bg-transparent pr-2 text-[11px] font-semibold tracking-normal outline-none",
+              "focus-ring-inset h-8 w-18 rounded-md bg-transparent px-1.5 text-[11px] font-semibold tracking-normal",
               "placeholder:text-neutral-400 dark:placeholder:text-neutral-600",
             ])}
             value={draftCode}
@@ -267,6 +274,37 @@ const RemoteShareControl = memo(function RemoteShareControlComponent() {
           />
         </motion.div>
       </motion.div>
+    </div>
+  );
+});
+
+const MotionPreferenceControl = memo(function MotionPreferenceControlComponent() {
+  const isVisible = useIsBarVisible();
+  const { reducedMotion, toggleReducedMotion } = useMotionPreference();
+  const Icon = reducedMotion ? icons.motionOff : icons.motion;
+
+  return (
+    <div data-tauri-drag-region={!isVisible}>
+      <button
+        type="button"
+        className={cn([
+          "rounded-md cursor-pointer h-8 w-8 flex items-center justify-center",
+          "opacity-70 hover:bg-black/5 dark:hover:bg-white/5 hover:opacity-100",
+          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:opacity-100",
+          "transition duration-300 ease-in-out",
+          !isVisible && "opacity-0 pointer-events-none",
+        ])}
+        aria-label="Pause animations"
+        aria-pressed={reducedMotion}
+        title={reducedMotion ? "Animations paused — click to resume" : "Pause animations"}
+        onClick={toggleReducedMotion}
+      >
+        <Icon
+          size={18}
+          aria-hidden="true"
+          className={cn(reducedMotion ? "text-neutral-500 dark:text-neutral-500" : undefined)}
+        />
+      </button>
     </div>
   );
 });
@@ -316,6 +354,7 @@ export const LeftControls = memo(function LeftControlsComponent({
         />
       )}
       <RemoteShareControl />
+      <MotionPreferenceControl />
     </div>
   );
 });

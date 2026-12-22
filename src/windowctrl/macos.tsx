@@ -8,28 +8,43 @@ import { useIsWindowFocus } from "../flow/windowFocus";
 import { events } from "../cmd/commands";
 import { getWindowControlsPortal } from "./portal";
 
-const windowsControlsPortal = getWindowControlsPortal();
+export const MACOS_WINDOW_BUTTON_LABELS = {
+  close: "Close window",
+  minimize: "Minimize window",
+  fullscreen: "Enter fullscreen",
+} as const;
 
 interface WindowButtonProps extends PropsWithChildren {
   className?: string;
+  label: string;
   onClick?: () => void;
   icon: React.ReactNode;
 }
 
-function WindowButton({ className, onClick, icon }: WindowButtonProps) {
+export function WindowButton({ className, label, onClick, icon }: WindowButtonProps) {
   return (
-    <div
+    <button
+      type="button"
+      aria-label={label}
       className={cn([
         "flex items-center justify-center",
-        "text-center",
-        "h-3 w-3 rounded-full bg-[#e5e5e5]/50 dark:bg-[#171717]/50",
-        "duration-300 transition",
-        className,
+        "h-6 w-6 min-h-6 min-w-6 rounded-full border-0 bg-transparent p-0",
+        "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
       ])}
       onClick={onClick}
     >
-      {icon}
-    </div>
+      <span
+        className={cn([
+          "flex items-center justify-center",
+          "text-center",
+          "h-3 w-3 rounded-full bg-[#e5e5e5]/50 dark:bg-[#171717]/50",
+          "duration-300 transition",
+          className,
+        ])}
+      >
+        {icon}
+      </span>
+    </button>
   );
 }
 
@@ -48,30 +63,34 @@ function Core() {
     };
   }, [appWindow]);
 
-  const iconcn = "opacity-0 group-hover:opacity-60 transition-opacity duration-300 mx-auto my-auto";
+  const iconcn =
+    "opacity-0 group-hover:opacity-60 group-focus-within:opacity-60 transition-opacity duration-300 mx-auto my-auto";
   const iconsize = 8;
 
   return (
     <div
       className={cn([
-        "group flex items-center h-8 mx-4 gap-2",
+        "group flex items-center h-8 mx-2.5 gap-0",
         isFullscreen && "opacity-0",
-        !windowFocused && "opacity-30 hover:opacity-100",
+        !windowFocused && "opacity-30 hover:opacity-100 focus-within:opacity-100",
         "transition-all duration-300",
       ])}
     >
       <WindowButton
-        className="group-hover:bg-[#ff5f57]"
+        label={MACOS_WINDOW_BUTTON_LABELS.close}
+        className="group-hover:bg-[#ff5f57] group-focus-within:bg-[#ff5f57]"
         icon={<icons.xmarksm size={iconsize} className={iconcn} />}
         onClick={() => appWindow.close()}
       />
       <WindowButton
-        className="group-hover:bg-[#ffbc2e]"
+        label={MACOS_WINDOW_BUTTON_LABELS.minimize}
+        className="group-hover:bg-[#ffbc2e] group-focus-within:bg-[#ffbc2e]"
         icon={<icons.minussm size={iconsize} className={iconcn} />}
         onClick={() => appWindow.minimize()}
       />
       <WindowButton
-        className="group-hover:bg-[#27c63f]"
+        label={MACOS_WINDOW_BUTTON_LABELS.fullscreen}
+        className="group-hover:bg-[#27c63f] group-focus-within:bg-[#27c63f]"
         icon={<icons.caretMaximizeDiagonal2 size={iconsize} className={iconcn} />}
         onClick={() => {
           appWindow.setFullscreen(true);
@@ -83,6 +102,15 @@ function Core() {
 }
 
 function MacOSControlsPortal() {
+  const portal = useMemo(
+    () => (typeof document === "undefined" ? null : getWindowControlsPortal()),
+    [],
+  );
+
+  if (!portal) {
+    return null;
+  }
+
   return ReactDOM.createPortal(
     <div
       style={{
@@ -94,7 +122,7 @@ function MacOSControlsPortal() {
     >
       <Core />
     </div>,
-    windowsControlsPortal,
+    portal,
   );
 }
 

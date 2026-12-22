@@ -100,10 +100,10 @@ describe("MusicSpectrumEditor", () => {
     assert.equal(resolveMusicSpectrumFloatingActionPlacementClassName("end"), "right-12");
   });
 
-  test("uses the row hover gate for title and canvas actions", () => {
+  test("uses the row hover and focus-within gate for title and canvas actions", () => {
     assert.equal(
       resolveMusicSpectrumRowHoverActionClassName(),
-      "opacity-0 transition-opacity duration-300 group-hover/spectrum-music-row:opacity-100",
+      "opacity-0 transition-opacity duration-300 group-hover/spectrum-music-row:opacity-100 group-focus-within/spectrum-music-row:opacity-100 focus-within:opacity-100",
     );
   });
 });

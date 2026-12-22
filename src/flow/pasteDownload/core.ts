@@ -1,4 +1,3 @@
-import { type as arkType } from "arktype";
 import type {
   DownloadCredentialRequestSignal,
   DownloadRootTitleEvidence,
@@ -7,13 +6,6 @@ import type {
   PastedDownloadUrlResolution,
 } from "@/src/cmd";
 
-const downloadUrlText = arkType("string.url");
-const singleDownloadUrlText = arkType("string").narrow(
-  (url, ctx) => !/[\s\x00-\x1f\x7f]/.test(url) || ctx.mustBe("one complete URL in clipboard text"),
-);
-const downloadableUrl = arkType("string.url.parse").narrow((url, ctx) =>
-  url.protocol === "http:" || url.protocol === "https:" ? true : ctx.mustBe("an http or https URL"),
-);
 const EMPTY_CLIPBOARD_TEXT = "Empty clipboard";
 const SINGLE_URL_TEXT_ERROR = "Clipboard must contain exactly one URL.";
 const DOWNLOAD_TASK_FAILED_ERROR = "Download task failed before the collection was ready.";
@@ -102,24 +94,24 @@ export function parseDownloadableClipboardUrl(text: string): ParsedDownloadableC
     };
   }
 
-  const validated = downloadUrlText(trimmed);
-  if (typeof validated !== "string") {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(trimmed);
+  } catch {
     return {
       ok: false,
       error: "Clipboard does not contain a valid URL.",
     };
   }
 
-  const singleUrl = singleDownloadUrlText(validated);
-  if (typeof singleUrl !== "string") {
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) {
     return {
       ok: false,
       error: SINGLE_URL_TEXT_ERROR,
     };
   }
 
-  const parsedUrl = downloadableUrl(singleUrl);
-  if (!(parsedUrl instanceof URL)) {
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
     return {
       ok: false,
       error: "Only http and https URLs can be downloaded.",
@@ -128,7 +120,7 @@ export function parseDownloadableClipboardUrl(text: string): ParsedDownloadableC
 
   return {
     ok: true,
-    urlText: singleUrl,
+    urlText: trimmed,
     url: parsedUrl,
   };
 }

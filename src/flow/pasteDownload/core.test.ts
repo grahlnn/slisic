@@ -14,6 +14,7 @@ import {
   downloadTaskIsTerminal,
   parseBatchClipboardDownloadUrls,
   parseClipboardDownloadUrl,
+  parseDownloadableClipboardUrl,
 } from "./core";
 
 describe("createInitialContext", () => {
@@ -21,6 +22,62 @@ describe("createInitialContext", () => {
     assert.deepEqual(createInitialContext(), {
       items: [],
       nextItemSequence: 0,
+    });
+  });
+});
+
+describe("parseDownloadableClipboardUrl", () => {
+  test("returns trimmed urlText and parsed URL instance for https and http urls", () => {
+    const httpsResult = parseDownloadableClipboardUrl("  https://example.com/watch?v=abc  ");
+    assert.equal(httpsResult.ok, true);
+    if (httpsResult.ok) {
+      assert.equal(httpsResult.urlText, "https://example.com/watch?v=abc");
+      assert.ok(httpsResult.url instanceof URL);
+      assert.equal(httpsResult.url.href, "https://example.com/watch?v=abc");
+    }
+
+    const httpResult = parseDownloadableClipboardUrl("http://example.com/list");
+    assert.equal(httpResult.ok, true);
+    if (httpResult.ok) {
+      assert.equal(httpResult.urlText, "http://example.com/list");
+      assert.ok(httpResult.url instanceof URL);
+      assert.equal(httpResult.url.protocol, "http:");
+    }
+  });
+
+  test("rejects empty or whitespace-only text", () => {
+    assert.deepEqual(parseDownloadableClipboardUrl(""), {
+      ok: false,
+      error: "Clipboard does not contain a URL.",
+    });
+    assert.deepEqual(parseDownloadableClipboardUrl("   \t\r\n  "), {
+      ok: false,
+      error: "Clipboard does not contain a URL.",
+    });
+  });
+
+  test("rejects embedded tabs, newlines, and control characters", () => {
+    assert.deepEqual(
+      parseDownloadableClipboardUrl("https://example.com/a\thttps://example.com/b"),
+      {
+        ok: false,
+        error: "Clipboard must contain exactly one URL.",
+      },
+    );
+    assert.deepEqual(
+      parseDownloadableClipboardUrl("https://example.com/a\nhttps://example.com/b"),
+      {
+        ok: false,
+        error: "Clipboard must contain exactly one URL.",
+      },
+    );
+    assert.deepEqual(parseDownloadableClipboardUrl("https://example.com/a\u0000b"), {
+      ok: false,
+      error: "Clipboard must contain exactly one URL.",
+    });
+    assert.deepEqual(parseDownloadableClipboardUrl("https://example.com/a\u007fb"), {
+      ok: false,
+      error: "Clipboard must contain exactly one URL.",
     });
   });
 });
@@ -33,10 +90,24 @@ describe("parseClipboardDownloadUrl", () => {
     });
   });
 
+  test("accepts an http url", () => {
+    assert.deepEqual(parseClipboardDownloadUrl("http://example.com/watch?v=abc"), {
+      ok: true,
+      url: "http://example.com/watch?v=abc",
+    });
+  });
+
   test("accepts youtube handle tab urls as a single downloadable url", () => {
     assert.deepEqual(parseClipboardDownloadUrl("https://www.youtube.com/@C418/releases"), {
       ok: true,
       url: "https://www.youtube.com/@C418/releases",
+    });
+  });
+
+  test("rejects empty or whitespace-only clipboard text", () => {
+    assert.deepEqual(parseClipboardDownloadUrl("   \t\n "), {
+      ok: false,
+      error: "Clipboard does not contain a URL.",
     });
   });
 
@@ -49,6 +120,17 @@ describe("parseClipboardDownloadUrl", () => {
 
   test("rejects a single paste containing more than one url", () => {
     assert.deepEqual(parseClipboardDownloadUrl("https://example.com/a https://example.com/b"), {
+      ok: false,
+      error: "Clipboard must contain exactly one URL.",
+    });
+  });
+
+  test("rejects urls containing embedded tabs or control characters", () => {
+    assert.deepEqual(parseClipboardDownloadUrl("https://example.com/a\tb"), {
+      ok: false,
+      error: "Clipboard must contain exactly one URL.",
+    });
+    assert.deepEqual(parseClipboardDownloadUrl("https://example.com/a\u001fb"), {
       ok: false,
       error: "Clipboard must contain exactly one URL.",
     });
