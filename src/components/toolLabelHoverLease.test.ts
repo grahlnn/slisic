@@ -219,4 +219,78 @@ describe("ToolLabel hover lease", () => {
       },
     );
   });
+
+  test("keeps the overlay open with focus source even without pointer presence", () => {
+    assert.deepEqual(
+      resolveToolLabelHoverLeaseFromPointerProbe({
+        interactionDisabled: false,
+        hasTool: true,
+        hasFocus: true,
+        pointerPosition: null,
+        hoverTarget: null,
+        overlay: null,
+      }),
+      {
+        kind: "open",
+        source: "focus",
+      },
+    );
+    assert.equal(
+      resolveToolLabelOverlayVisibility({
+        lease: {
+          kind: "open",
+          source: "focus",
+        },
+        hasTool: true,
+        interactionDisabled: false,
+      }),
+      true,
+    );
+  });
+
+  test("preserves focus lease identity across repeated sync updates", () => {
+    const focusLease = {
+      kind: "open",
+      source: "focus",
+    } as const;
+
+    assert.equal(
+      resolveToolLabelHoverLeaseUpdate(focusLease, {
+        kind: "open",
+        source: "focus",
+      }),
+      focusLease,
+    );
+  });
+
+  test("still closes a focused lease when interaction is disabled or tool is missing", () => {
+    assert.deepEqual(
+      resolveToolLabelHoverLeaseFromPointerProbe({
+        interactionDisabled: true,
+        hasTool: true,
+        hasFocus: true,
+        pointerPosition: null,
+        hoverTarget: null,
+        overlay: null,
+      }),
+      {
+        kind: "closed",
+        reason: "disabled",
+      },
+    );
+    assert.deepEqual(
+      resolveToolLabelHoverLeaseFromPointerProbe({
+        interactionDisabled: false,
+        hasTool: false,
+        hasFocus: true,
+        pointerPosition: null,
+        hoverTarget: null,
+        overlay: null,
+      }),
+      {
+        kind: "closed",
+        reason: "missing-tool",
+      },
+    );
+  });
 });
