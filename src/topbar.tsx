@@ -202,6 +202,7 @@ const RemoteShareControl = memo(function RemoteShareControlComponent() {
         className={cn([
           "group/remote-share rounded-md cursor-default h-8 flex items-center justify-center overflow-hidden",
           "opacity-70 hover:bg-black/5 dark:hover:bg-white/5 hover:opacity-100",
+          "focus-within:bg-black/5 dark:focus-within:bg-white/5 focus-within:opacity-100",
           "transition duration-300 ease-in-out",
           !isVisible && "opacity-0 pointer-events-none",
         ])}
@@ -211,7 +212,7 @@ const RemoteShareControl = memo(function RemoteShareControlComponent() {
       >
         <button
           type="button"
-          className="flex size-8 shrink-0 items-center justify-center rounded-md"
+          className="focus-ring-inset flex size-8 shrink-0 items-center justify-center rounded-md"
           aria-label={status.enabled ? "Disable remote share" : "Enable remote share"}
           onClick={() => void toggleEnabled()}
         >
@@ -230,7 +231,7 @@ const RemoteShareControl = memo(function RemoteShareControlComponent() {
         >
           <input
             className={cn([
-              "h-8 w-18 bg-transparent pr-2 text-[11px] font-semibold tracking-normal outline-none",
+              "focus-ring-inset h-8 w-18 rounded-md bg-transparent px-1.5 text-[11px] font-semibold tracking-normal",
               "placeholder:text-neutral-400 dark:placeholder:text-neutral-600",
             ])}
             value={draftCode}
