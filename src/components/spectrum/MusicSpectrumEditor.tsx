@@ -141,7 +141,7 @@ export function resolveMusicSpectrumFloatingActionPlacementClassName(
 }
 
 export function resolveMusicSpectrumRowHoverActionClassName() {
-  return "opacity-0 transition-opacity duration-300 group-hover/spectrum-music-row:opacity-100";
+  return "opacity-0 transition-opacity duration-300 group-hover/spectrum-music-row:opacity-100 group-focus-within/spectrum-music-row:opacity-100 focus-within:opacity-100";
 }
 
 export function resolveMusicSpectrumTitleTextClassName() {

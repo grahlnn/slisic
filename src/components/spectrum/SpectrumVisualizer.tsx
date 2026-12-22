@@ -1991,7 +1991,7 @@ function WaveformSelectionHandle(args: {
       <button
         type="button"
         aria-label={args.edge === "start" ? "Adjust start" : "Adjust end"}
-        className="pointer-events-auto absolute inset-y-0 w-5 cursor-ew-resize touch-none bg-transparent p-0 focus:outline-none"
+        className="focus-ring-inset pointer-events-auto absolute inset-y-0 w-5 cursor-ew-resize touch-none rounded-sm bg-transparent p-0"
         style={{ left: marker.handleCenterX, transform: "translateX(-50%)" }}
         onPointerCancel={args.onPointerCancel}
         onPointerDown={(event) => args.onPointerDown(args.edge, event)}
@@ -2044,7 +2044,7 @@ function WaveformPlayheadOverlay(args: {
       <button
         type="button"
         aria-label="Adjust playback position"
-        className="absolute inset-y-0 left-0 z-[5] w-7 -translate-x-1/2 cursor-ew-resize touch-none border-0 bg-transparent p-0 focus:outline-none"
+        className="focus-ring-inset absolute inset-y-0 left-0 z-[5] w-7 -translate-x-1/2 cursor-ew-resize touch-none rounded-sm border-0 bg-transparent p-0"
         style={{
           opacity: "var(--waveform-playhead-opacity, 0)",
           transform: "translate3d(var(--waveform-playhead-x, -9999px), 0, 0)",
