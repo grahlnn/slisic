@@ -32,7 +32,14 @@ log = "0.4"
 tracing = { version = "0.1", features = ["log"] }
 tauri-plugin-log = "2.8.0"
 tauri-plugin-shell = "2"
-tokio = { version = "1.52.3", features = ["macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.52.3", features = [
+  "macros",
+  "net",
+  "process",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
 specta = "2.0.0-rc.25"
 specta-typescript = "0.0.12"
 tauri-plugin-os = "2"
@@ -55,7 +62,7 @@ tar = "0.4.46"
 xz2 = { version = "0.1.7", features = ["static"] }
 chrono = { version = "0.4.44", features = ["serde", "clock"] }
 rand = "0.10.1"
-tauri = { version = "2.11.2", features = ["image-png", "macos-private-api", "protocol-asset"] }
+tauri = { version = "2.11.2", features = ["image-png", "macos-private-api"] }
 tauri-specta = { version = "2.0.0-rc.25", features = ["derive", "typescript"] }
 tauri-plugin-fs = "2"
 rustfft = "6.4.1"

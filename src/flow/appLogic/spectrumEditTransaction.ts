@@ -300,10 +300,7 @@ function hasExpectedSpectrumEditEvidence(
   }
 }
 
-function baselineContainsMusicEditTarget(
-  baseline: SpectrumEditProjectionInput,
-  edit: MusicEdit,
-) {
+function baselineContainsMusicEditTarget(baseline: SpectrumEditProjectionInput, edit: MusicEdit) {
   return baseline.collections.some((collection) =>
     collection.musics.some(
       (music) =>
@@ -334,9 +331,7 @@ function evidenceTargetsBaseline(
 ) {
   return (
     evidence.musicEdits.every((edit) => baselineContainsMusicEditTarget(baseline, edit)) &&
-    evidence.musicDeletes.every((deletion) =>
-      baselineContainsMusicDeleteTarget(baseline, deletion),
-    )
+    evidence.musicDeletes.every((deletion) => baselineContainsMusicDeleteTarget(baseline, deletion))
   );
 }
 

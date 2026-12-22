@@ -177,8 +177,7 @@ export function PlayListPageItem({
   });
   const retainedTitleHoverRequestVisual =
     resolvePlayListPageItemRequestedTitleHoverVisual(viewModel);
-  const requestedTitleHoverVisual =
-    resolvePlayListPageItemTitleHoverLockRequestedVisual(viewModel);
+  const requestedTitleHoverVisual = resolvePlayListPageItemTitleHoverLockRequestedVisual(viewModel);
   const titleHoverLockedBeforeRender = titleHoverLockedUntilIdleRef.current;
   const retainedTitleHoverVisual = useCollectionTitleRetainedHoverVisual(
     retainedTitleHoverRequestVisual,
@@ -327,11 +326,14 @@ export function PlayListPageItem({
               gesture: viewModel.commitGesture,
             });
 
-            recordTrace("playlist-item-click", createTracePayload({
-              eventDetail: event.detail,
-              shouldFallbackPrimaryCommit,
-              shouldItemCommit,
-            }));
+            recordTrace(
+              "playlist-item-click",
+              createTracePayload({
+                eventDetail: event.detail,
+                shouldFallbackPrimaryCommit,
+                shouldItemCommit,
+              }),
+            );
 
             if (shouldFallbackPrimaryCommit) {
               recordTrace("playlist-item-fallback-primary-commit-before", createTracePayload());

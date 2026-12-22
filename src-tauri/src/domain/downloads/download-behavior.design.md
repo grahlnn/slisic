@@ -520,18 +520,18 @@ Focused tests must cover:
 
 ## Command Owners And Event Outputs
 
-| Command or event | Owner | Output | Closed path |
-| --- | --- | --- | --- |
-| root probe command | `downloads::service` through bounded root probe admission | `CollectionSyncPlan` | UI or paste candidate starts provider root probes directly |
-| leaf prepare command | `LeafPipelineState` through `downloads::service` | prepared leaf evidence or failed leaf evidence | prepare stage writes collection rows |
-| leaf audio download command | `LeafPipelineState` through `yt_dlp` | temporary artifact or failed leaf evidence | download stage writes final collection files |
-| existing file check | `collection_import` | existing final-file evidence | existing file becomes playable without persisted music rows |
-| final file commit | `collection_import` | stable relative path | download runtime creates folders or final files directly |
-| music row persist | `collection_import` | canonical collection music rows | task leafs or UI rows become music truth |
-| manifest write | `collection_import` | collection manifest file | manifest state is inferred from task status |
-| task change publish | `downloads::service` | task wake signal | task wake creates playback state |
-| playable library wake | `collection_import` through `playlist_playback::service` | playable index refresh demand | download task change bypasses canonical music rows |
-| trace record | trace lifecycle | diagnostic row only | trace event drives any transition |
+| Command or event            | Owner                                                     | Output                                         | Closed path                                                 |
+| --------------------------- | --------------------------------------------------------- | ---------------------------------------------- | ----------------------------------------------------------- |
+| root probe command          | `downloads::service` through bounded root probe admission | `CollectionSyncPlan`                           | UI or paste candidate starts provider root probes directly  |
+| leaf prepare command        | `LeafPipelineState` through `downloads::service`          | prepared leaf evidence or failed leaf evidence | prepare stage writes collection rows                        |
+| leaf audio download command | `LeafPipelineState` through `yt_dlp`                      | temporary artifact or failed leaf evidence     | download stage writes final collection files                |
+| existing file check         | `collection_import`                                       | existing final-file evidence                   | existing file becomes playable without persisted music rows |
+| final file commit           | `collection_import`                                       | stable relative path                           | download runtime creates folders or final files directly    |
+| music row persist           | `collection_import`                                       | canonical collection music rows                | task leafs or UI rows become music truth                    |
+| manifest write              | `collection_import`                                       | collection manifest file                       | manifest state is inferred from task status                 |
+| task change publish         | `downloads::service`                                      | task wake signal                               | task wake creates playback state                            |
+| playable library wake       | `collection_import` through `playlist_playback::service`  | playable index refresh demand                  | download task change bypasses canonical music rows          |
+| trace record                | trace lifecycle                                           | diagnostic row only                            | trace event drives any transition                           |
 
 ## Exceptions
 

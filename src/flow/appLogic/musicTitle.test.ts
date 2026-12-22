@@ -57,7 +57,7 @@ const sampleCollection: Collection = {
       start_ms: 0,
       end_ms: 120_000,
       liked: false,
-      },
+    },
   ],
   last_updated: "2026-04-13T00:00:00Z",
   enable_updates: null,
@@ -579,7 +579,7 @@ describe("musicDraft", () => {
           start_ms: 0,
           end_ms: 120_000,
           liked: false,
-                url: "https://example.com/quiet-morning#a#spectrum#0#120000#Track%20Draft",
+          url: "https://example.com/quiet-morning#a#spectrum#0#120000#Track%20Draft",
           canonical_music_id:
             "source:https://example.com/quiet-morning#a#spectrum#0#120000#Track%20Draft:0:120000",
         },

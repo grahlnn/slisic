@@ -405,7 +405,7 @@ describe("AudioShaderBackground model", () => {
         bright_transient: 0.88,
         instant_energy: 0.92,
       },
-      nowMs: 1_500,
+      nowMs: 500,
       timeOriginMs: 20,
     });
 

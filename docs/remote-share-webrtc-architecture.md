@@ -38,16 +38,16 @@ bytes at 16 MiB. Repair requests consult only that store.
 change, run `node scripts/wire.mjs --sync` in the adjacent viewer repository. The viewer's
 architecture check compares that snapshot with this checkout when both repositories are present.
 
-| Offset | Bytes | Big-endian field |
-| --- | --- | --- |
-| 0 | 4 | SLH2 magic |
-| 4 | 4 | Request ID |
-| 8 | 2 | Zero-based sequence number |
-| 10 | 2 | Data shard count |
-| 12 | 2 | Parity shard count |
-| 14 | 1 | Initial send 0 or repair 1 |
-| 15 | 1 | End-of-attempt bit 0 and parity bit 1 |
-| 16 | 4 | Original byte length |
+| Offset | Bytes | Big-endian field                      |
+| ------ | ----- | ------------------------------------- |
+| 0      | 4     | SLH2 magic                            |
+| 4      | 4     | Request ID                            |
+| 8      | 2     | Zero-based sequence number            |
+| 10     | 2     | Data shard count                      |
+| 12     | 2     | Parity shard count                    |
+| 14     | 1     | Initial send 0 or repair 1            |
+| 15     | 1     | End-of-attempt bit 0 and parity bit 1 |
+| 16     | 4     | Original byte length                  |
 
 One unordered `slisic.media.v3` channel with zero retransmits carries requests, cancellations,
 missing-index lists and self-describing frames. A 1,180-byte payload plus header fits one

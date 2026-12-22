@@ -10,58 +10,25 @@ import {
 
 describe("trace registry", () => {
   test("resolves registered events to their probe owner", () => {
-    assert.equal(
-      resolveTraceProbe("playlist-page-projection"),
-      "playlist-page",
-    );
-    assert.equal(
-      resolveTraceProbe("playlist-play-action-start"),
-      "playlist-playback",
-    );
-    assert.equal(
-      resolveTraceProbe("playlist-play-backend-start"),
-      "playlist-playback",
-    );
+    assert.equal(resolveTraceProbe("playlist-page-projection"), "playlist-page");
+    assert.equal(resolveTraceProbe("playlist-play-action-start"), "playlist-playback");
+    assert.equal(resolveTraceProbe("playlist-play-backend-start"), "playlist-playback");
     assert.equal(
       resolveTraceProbe("player-playback-surface-status-event-received"),
       "playlist-playback",
     );
-    assert.equal(
-      resolveTraceProbe("playlist-playable-index-read-hit"),
-      "playback-diagnostics",
-    );
-    assert.equal(
-      resolveTraceProbe("player-range-completion"),
-      "playback-diagnostics",
-    );
-    assert.equal(
-      resolveTraceProbe("list-config-check-clicked"),
-      "list-config-check",
-    );
-    assert.equal(
-      resolveTraceProbe("config-title-check-clicked"),
-      "config-title-check-flow",
-    );
-    assert.equal(
-      resolveTraceProbe("editable-title-input-change"),
-      "config-title-check-flow",
-    );
-    assert.equal(
-      resolveTraceProbe("app-draft-name-change-requested"),
-      "config-title-check-flow",
-    );
+    assert.equal(resolveTraceProbe("playlist-playable-index-read-hit"), "playback-diagnostics");
+    assert.equal(resolveTraceProbe("player-range-completion"), "playback-diagnostics");
+    assert.equal(resolveTraceProbe("list-config-check-clicked"), "list-config-check");
+    assert.equal(resolveTraceProbe("config-title-check-clicked"), "config-title-check-flow");
+    assert.equal(resolveTraceProbe("editable-title-input-change"), "config-title-check-flow");
+    assert.equal(resolveTraceProbe("app-draft-name-change-requested"), "config-title-check-flow");
     assert.equal(
       resolveTraceProbe("config-title-playlist-commit-submit-done"),
       "config-title-check-flow",
     );
-    assert.equal(
-      resolveTraceProbe("title-handoff-config-freeze"),
-      "title-handoff-flow",
-    );
-    assert.equal(
-      resolveTraceProbe("app-title-handoff-back-projected"),
-      "title-handoff-flow",
-    );
+    assert.equal(resolveTraceProbe("title-handoff-config-freeze"), "title-handoff-flow");
+    assert.equal(resolveTraceProbe("app-title-handoff-back-projected"), "title-handoff-flow");
     assert.equal(resolveTraceProbe("unknown-debug-event"), null);
   });
 

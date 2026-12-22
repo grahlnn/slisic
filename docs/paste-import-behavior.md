@@ -29,14 +29,14 @@ after the task is accepted and cannot block title feedback.
 
 ## Owners
 
-| Owner | Role | Does not own |
-| --- | --- | --- |
-| `pasteDownload/core` | candidate state, candidate-local evidence reflection | provider IO, collection persistence, UI layout |
-| `pasteDownload/machine` | candidate effect composition and async result ownership | title semantics, download execution, draft commit semantics |
-| `ListConfig.view-model` | projection of candidates into labels and loading affordance | download task lifecycle, title probing, DB truth |
-| `downloads::service` | task enqueue, task execution, root title evidence command | frontend interaction state |
-| `downloads::yt_dlp` | provider probes and downloads | persistence, UI candidate lifecycle |
-| `collection_import` | prepared collection shell/materialization persistence | clipboard interaction or title-first UX |
+| Owner                   | Role                                                        | Does not own                                                |
+| ----------------------- | ----------------------------------------------------------- | ----------------------------------------------------------- |
+| `pasteDownload/core`    | candidate state, candidate-local evidence reflection        | provider IO, collection persistence, UI layout              |
+| `pasteDownload/machine` | candidate effect composition and async result ownership     | title semantics, download execution, draft commit semantics |
+| `ListConfig.view-model` | projection of candidates into labels and loading affordance | download task lifecycle, title probing, DB truth            |
+| `downloads::service`    | task enqueue, task execution, root title evidence command   | frontend interaction state                                  |
+| `downloads::yt_dlp`     | provider probes and downloads                               | persistence, UI candidate lifecycle                         |
+| `collection_import`     | prepared collection shell/materialization persistence       | clipboard interaction or title-first UX                     |
 
 ## Invariants
 

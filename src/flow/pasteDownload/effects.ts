@@ -83,18 +83,21 @@ export function requestPastedDownloadUrlResolution(args: {
     return;
   }
 
-  fastUrlResolveQueueFor(args.actor).enqueue({
-    id,
-    url: parsed.url,
-    sink: {
-      completed: ({ id, resolution }) => {
-        args.actor.send(candidateResolveCompleted.load({ id, resolution }));
-      },
-      failed: ({ id, error }) => {
-        args.actor.send(candidateResolveFailed.load({ id, error }));
+  fastUrlResolveQueueFor(args.actor).enqueue(
+    {
+      id,
+      url: parsed.url,
+      sink: {
+        completed: ({ id, resolution }) => {
+          args.actor.send(candidateResolveCompleted.load({ id, resolution }));
+        },
+        failed: ({ id, error }) => {
+          args.actor.send(candidateResolveFailed.load({ id, error }));
+        },
       },
     },
-  }, { priority: "front" });
+    { priority: "front" },
+  );
 }
 
 export function cancelCandidateEffects(args: { actor: object; id: string }) {

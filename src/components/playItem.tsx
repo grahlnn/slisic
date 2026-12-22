@@ -532,10 +532,7 @@ function PlayItemText({
       blurCheckFrameRef.current = ownerWindow.requestAnimationFrame(() => {
         blurCheckFrameRef.current = null;
         if (
-          !isTargetWithinElements(ownerDocument.activeElement, [
-            scope.current,
-            toolbarRef.current,
-          ])
+          !isTargetWithinElements(ownerDocument.activeElement, [scope.current, toolbarRef.current])
         ) {
           setIsKeyboardFocusActive(false);
         }

@@ -233,8 +233,7 @@ describe("pasteDownload machine", () => {
 
     await waitForContext(
       actor,
-      (context: { items: Array<{ status: string }> }) =>
-        context.items[0]?.status === "preparing",
+      (context: { items: Array<{ status: string }> }) => context.items[0]?.status === "preparing",
     );
 
     expect(actor.getSnapshot().context.items).toEqual([
@@ -268,8 +267,7 @@ describe("pasteDownload machine", () => {
 
     await waitForContext(
       actor,
-      (context: { items: Array<{ status: string }> }) =>
-        context.items[0]?.status === "preparing",
+      (context: { items: Array<{ status: string }> }) => context.items[0]?.status === "preparing",
     );
 
     expect(actor.getSnapshot().context.items[0]?.displayText).toBe(sampleResource.url);
@@ -292,8 +290,7 @@ describe("pasteDownload machine", () => {
     actor.send(pasteRequested.load(sampleResource.url));
     await waitForContext(
       actor,
-      (context: { items: Array<{ status: string }> }) =>
-        context.items[0]?.status === "preparing",
+      (context: { items: Array<{ status: string }> }) => context.items[0]?.status === "preparing",
     );
 
     actor.send(

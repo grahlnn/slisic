@@ -75,10 +75,7 @@ const defaultPort: AudioVisualizationReactivityPort = {
 const trackCache = new Map<string, AudioVisualizationTrackCacheEntry>();
 let lastReactivityTraceAtMs = 0;
 
-function recordAudioVisualizationReactivityTrace(
-  event: string,
-  payload: Record<string, unknown>,
-) {
+function recordAudioVisualizationReactivityTrace(event: string, payload: Record<string, unknown>) {
   const nowMs = performance.now();
   if (nowMs - lastReactivityTraceAtMs < AUDIO_VISUALIZATION_REACTIVITY_TRACE_INTERVAL_MS) {
     return;
@@ -268,7 +265,10 @@ export function resolveAudioVisualizationBrightTransientFromTile(args: {
   const averageEnvelope = envelopeSum / Math.max(1, sampleCount);
   const averageVariation = variationSum / Math.max(1, sampleCount - 1);
 
-  return Math.min(1, Math.max(0, averageVariation * 3.8 + averageEnvelope * averageVariation * 2.2));
+  return Math.min(
+    1,
+    Math.max(0, averageVariation * 3.8 + averageEnvelope * averageVariation * 2.2),
+  );
 }
 
 function resolveAudioVisualizationReactiveAudioFromTile(args: {
@@ -420,10 +420,10 @@ export function resolveAudioVisualizationLiveFrame(
   }
 
   const reactiveAudio = resolveAudioVisualizationReactiveAudioFromTile({
-      filePath: frame.file_path,
-      seconds,
-      summary: track.summary,
-      tile: tileEntry.data,
+    filePath: frame.file_path,
+    seconds,
+    summary: track.summary,
+    tile: tileEntry.data,
   });
   recordAudioVisualizationReactivityTrace("player-audio-visualizer-live-frame-reactive-audio", {
     brightTransient: reactiveAudio.brightTransient,

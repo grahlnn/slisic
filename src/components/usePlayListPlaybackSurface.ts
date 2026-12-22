@@ -73,27 +73,30 @@ export function usePlayListPlaybackSurface({
     setPlaybackSurface(next);
   }, []);
 
-  const handleTorphStageChange = useCallback((key: string, stage: TorphStage) => {
-    torphStagesRef.current[key] = stage;
-    const current = playbackSurfaceRef.current;
-    const next = resolvePlaybackSurfaceAfterTorphStage({
-      current,
-      playlistName: key,
-      stage,
-    });
+  const handleTorphStageChange = useCallback(
+    (key: string, stage: TorphStage) => {
+      torphStagesRef.current[key] = stage;
+      const current = playbackSurfaceRef.current;
+      const next = resolvePlaybackSurfaceAfterTorphStage({
+        current,
+        playlistName: key,
+        stage,
+      });
 
-    recordTrace("playlist-surface-torph-stage-change", {
-      key,
-      stage,
-      current: tracePlaybackSurfaceState(current),
-      next: tracePlaybackSurfaceState(next),
-      changed: current !== next,
-    });
+      recordTrace("playlist-surface-torph-stage-change", {
+        key,
+        stage,
+        current: tracePlaybackSurfaceState(current),
+        next: tracePlaybackSurfaceState(next),
+        changed: current !== next,
+      });
 
-    if (next !== current) {
-      commitPlaybackSurface(next);
-    }
-  }, [commitPlaybackSurface]);
+      if (next !== current) {
+        commitPlaybackSurface(next);
+      }
+    },
+    [commitPlaybackSurface],
+  );
 
   useLayoutEffect(() => {
     const nowPlayingTrack =

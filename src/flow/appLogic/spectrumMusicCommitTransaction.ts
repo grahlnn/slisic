@@ -40,12 +40,7 @@ export interface SpectrumMusicCommitSink {
 export interface SpectrumMusicCommitTrace {
   failed?(input: { epoch: number; error: string; phase: SpectrumMusicCommitPhase }): void;
   finished?(input: { epoch: number }): void;
-  requested?(input: {
-    creates: number;
-    deletes: number;
-    epoch: number;
-    updates: number;
-  }): void;
+  requested?(input: { creates: number; deletes: number; epoch: number; updates: number }): void;
 }
 
 export function createSpectrumMusicCommitPlan(args: {

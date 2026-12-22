@@ -76,60 +76,66 @@ export function PlayListPage({
   const titleReturnSurface = usePlayListTitleReturnSurface(titleReturnSurfaceTargetLayoutId);
   const [pressedTitleLayoutId, setPressedTitleLayoutId] = useState<string | null>(null);
   const releasePressedTitleLayoutFrameRef = useRef<number | null>(null);
-  const releasePressedTitleLayoutId = useCallback((layoutId?: string) => {
-    const traceLayoutId = layoutId ?? pressedTitleLayoutId;
-    recordTrace("playlist-page-pressed-title-release-requested", {
-      pressedTitleLayoutId: traceLayoutId,
-      hasPendingFrame: releasePressedTitleLayoutFrameRef.current !== null,
-    });
-
-    if (typeof window === "undefined") {
-      setPressedTitleLayoutId(null);
-      recordTrace("playlist-page-pressed-title-release-immediate", {
+  const releasePressedTitleLayoutId = useCallback(
+    (layoutId?: string) => {
+      const traceLayoutId = layoutId ?? pressedTitleLayoutId;
+      recordTrace("playlist-page-pressed-title-release-requested", {
         pressedTitleLayoutId: traceLayoutId,
+        hasPendingFrame: releasePressedTitleLayoutFrameRef.current !== null,
       });
-      return;
-    }
 
-    if (releasePressedTitleLayoutFrameRef.current !== null) {
-      window.cancelAnimationFrame(releasePressedTitleLayoutFrameRef.current);
-      recordTrace("playlist-page-pressed-title-release-frame-cancelled", {
-        pressedTitleLayoutId: traceLayoutId,
+      if (typeof window === "undefined") {
+        setPressedTitleLayoutId(null);
+        recordTrace("playlist-page-pressed-title-release-immediate", {
+          pressedTitleLayoutId: traceLayoutId,
+        });
+        return;
+      }
+
+      if (releasePressedTitleLayoutFrameRef.current !== null) {
+        window.cancelAnimationFrame(releasePressedTitleLayoutFrameRef.current);
+        recordTrace("playlist-page-pressed-title-release-frame-cancelled", {
+          pressedTitleLayoutId: traceLayoutId,
+        });
+      }
+
+      releasePressedTitleLayoutFrameRef.current = window.requestAnimationFrame(() => {
+        releasePressedTitleLayoutFrameRef.current = null;
+        setPressedTitleLayoutId(null);
+        recordTrace("playlist-page-pressed-title-released", {
+          pressedTitleLayoutId: traceLayoutId,
+        });
       });
-    }
-
-    releasePressedTitleLayoutFrameRef.current = window.requestAnimationFrame(() => {
-      releasePressedTitleLayoutFrameRef.current = null;
-      setPressedTitleLayoutId(null);
-      recordTrace("playlist-page-pressed-title-released", {
-        pressedTitleLayoutId: traceLayoutId,
-      });
-    });
-  }, [pressedTitleLayoutId]);
-  const commitPressedTitleLayoutId = useCallback((layoutId?: string) => {
-    recordTrace("playlist-page-pressed-title-commit-requested", {
-      layoutId: layoutId ?? null,
-      pressedTitleLayoutId,
-    });
-
-    if (!layoutId) {
-      recordTrace("playlist-page-pressed-title-commit-skipped", {
-        reason: "missing_layout_id",
+    },
+    [pressedTitleLayoutId],
+  );
+  const commitPressedTitleLayoutId = useCallback(
+    (layoutId?: string) => {
+      recordTrace("playlist-page-pressed-title-commit-requested", {
+        layoutId: layoutId ?? null,
         pressedTitleLayoutId,
       });
-      return;
-    }
 
-    // Motion samples the outgoing layout source before the play state commit,
-    // so the pressed title must expose its handoff weight evidence in the same
-    // semantic playback transaction.
-    flushSync(() => {
-      setPressedTitleLayoutId(layoutId);
-    });
-    recordTrace("playlist-page-pressed-title-committed", {
-      layoutId,
-    });
-  }, [pressedTitleLayoutId]);
+      if (!layoutId) {
+        recordTrace("playlist-page-pressed-title-commit-skipped", {
+          reason: "missing_layout_id",
+          pressedTitleLayoutId,
+        });
+        return;
+      }
+
+      // Motion samples the outgoing layout source before the play state commit,
+      // so the pressed title must expose its handoff weight evidence in the same
+      // semantic playback transaction.
+      flushSync(() => {
+        setPressedTitleLayoutId(layoutId);
+      });
+      recordTrace("playlist-page-pressed-title-committed", {
+        layoutId,
+      });
+    },
+    [pressedTitleLayoutId],
+  );
   useLayoutEffect(
     () => () => {
       if (releasePressedTitleLayoutFrameRef.current !== null) {

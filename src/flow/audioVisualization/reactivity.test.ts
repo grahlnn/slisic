@@ -11,10 +11,7 @@ import {
   resolveAudioVisualizationLiveFrame,
   resolveAudioVisualizationReactiveFrame,
 } from "./reactivity";
-import {
-  AUDIO_VISUALIZATION_LIVE_SIGNAL_TTL_MS,
-  normalizeAudioVisualizationFrame,
-} from "./model";
+import { AUDIO_VISUALIZATION_LIVE_SIGNAL_TTL_MS, normalizeAudioVisualizationFrame } from "./model";
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
 

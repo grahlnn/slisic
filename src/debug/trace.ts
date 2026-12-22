@@ -136,9 +136,7 @@ export function isTraceInstalled() {
   return typeof window !== "undefined" && window.__traceInstalled === true;
 }
 
-export function resolveTraceProbe(
-  event: string,
-): TraceProbe | null {
+export function resolveTraceProbe(event: string): TraceProbe | null {
   return resolveTraceProbes(event)[0] ?? null;
 }
 
@@ -170,10 +168,7 @@ export function getEnabledTraceProbes() {
   return [...enabledProbes];
 }
 
-export function shouldRecordTraceEvent(args: {
-  enabled: ReadonlySet<TraceProbe>;
-  event: string;
-}) {
+export function shouldRecordTraceEvent(args: { enabled: ReadonlySet<TraceProbe>; event: string }) {
   return resolveTraceProbes(args.event).some((probe) => args.enabled.has(probe));
 }
 
@@ -196,9 +191,7 @@ export function recordTrace(event: string, payload: Record<string, unknown> = {}
   trimEntries();
 }
 
-export function summarizeTraceEntries(
-  traceEntries: readonly TraceEntry[] = entries,
-): TraceSummary {
+export function summarizeTraceEntries(traceEntries: readonly TraceEntry[] = entries): TraceSummary {
   const eventCounts: Record<string, number> = {};
 
   for (const entry of traceEntries) {
@@ -231,11 +224,7 @@ async function saveTrace() {
 function deprecatedTraceGlobalKeys() {
   const legacyName = `${"render"}${"Performance"}${"Trace"}`;
   const legacyPublicName = `${"Render"}${"Performance"}${"Trace"}`;
-  return [
-    `__${legacyName}Api`,
-    `__${legacyName}Installed`,
-    `save${legacyPublicName}`,
-  ];
+  return [`__${legacyName}Api`, `__${legacyName}Installed`, `save${legacyPublicName}`];
 }
 
 function clearDeprecatedTraceGlobals() {

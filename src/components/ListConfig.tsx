@@ -958,7 +958,7 @@ export function ListConfig() {
       });
       appLogicAction.changeDraftName(value);
     },
-    [],
+    [viewModel.title.layoutId, viewModel.title.value],
   );
 
   async function handleChangeSavePath() {

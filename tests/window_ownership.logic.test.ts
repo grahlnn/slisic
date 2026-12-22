@@ -65,7 +65,8 @@ function createWindowEventHarness(baseWindow: Window | undefined) {
 function restoreWindow(originalWindow: Window | undefined, originalInternals: unknown) {
   const restoredWindow = originalWindow ?? createWindowEventHarness(undefined).value;
   if (!(restoredWindow as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
-    (restoredWindow as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = createTauriInternals("main");
+    (restoredWindow as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ =
+      createTauriInternals("main");
   }
   Object.defineProperty(globalThis, "window", {
     configurable: true,
@@ -73,22 +74,27 @@ function restoreWindow(originalWindow: Window | undefined, originalInternals: un
   });
 
   if (restoredWindow && originalInternals) {
-    (globalThis.window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = originalInternals;
+    (globalThis.window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ =
+      originalInternals;
   }
 }
 
 describe("window ownership state", () => {
   test("maximize state actor binds to the current renderer window handle", async () => {
     const originalWindow = globalThis.window;
-    const originalInternals = (originalWindow as (Window & {
-      __TAURI_INTERNALS__?: {
-        metadata?: {
-          currentWindow?: {
-            label?: string;
-          };
-        };
-      };
-    }) | undefined)?.__TAURI_INTERNALS__;
+    const originalInternals = (
+      originalWindow as
+        | (Window & {
+            __TAURI_INTERNALS__?: {
+              metadata?: {
+                currentWindow?: {
+                  label?: string;
+                };
+              };
+            };
+          })
+        | undefined
+    )?.__TAURI_INTERNALS__;
 
     Object.defineProperty(globalThis, "window", {
       configurable: true,
@@ -121,15 +127,19 @@ describe("window ownership state", () => {
 
   test("focus actor subscribes to the owning renderer window only", async () => {
     const originalWindow = globalThis.window;
-    const originalInternals = (originalWindow as (Window & {
-      __TAURI_INTERNALS__?: {
-        metadata?: {
-          currentWindow?: {
-            label?: string;
-          };
-        };
-      };
-    }) | undefined)?.__TAURI_INTERNALS__;
+    const originalInternals = (
+      originalWindow as
+        | (Window & {
+            __TAURI_INTERNALS__?: {
+              metadata?: {
+                currentWindow?: {
+                  label?: string;
+                };
+              };
+            };
+          })
+        | undefined
+    )?.__TAURI_INTERNALS__;
 
     Object.defineProperty(globalThis, "window", {
       configurable: true,
@@ -162,15 +172,19 @@ describe("window ownership state", () => {
 
   test("same-label reopen refreshes maximize and focus ownership instead of reusing a stale actor", async () => {
     const originalWindow = globalThis.window;
-    const originalInternals = (originalWindow as (Window & {
-      __TAURI_INTERNALS__?: {
-        metadata?: {
-          currentWindow?: {
-            label?: string;
-          };
-        };
-      };
-    }) | undefined)?.__TAURI_INTERNALS__;
+    const originalInternals = (
+      originalWindow as
+        | (Window & {
+            __TAURI_INTERNALS__?: {
+              metadata?: {
+                currentWindow?: {
+                  label?: string;
+                };
+              };
+            };
+          })
+        | undefined
+    )?.__TAURI_INTERNALS__;
 
     const firstHarness = createWindowEventHarness(originalWindow);
     Object.defineProperty(globalThis, "window", {

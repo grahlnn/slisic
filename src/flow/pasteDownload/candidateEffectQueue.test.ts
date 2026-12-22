@@ -135,10 +135,7 @@ describe("candidate effect queue", () => {
 
     queue.enqueue({ id: "candidate:active", input: "active", sink });
     queue.enqueue({ id: "candidate:normal", input: "normal", sink });
-    queue.enqueue(
-      { id: "candidate:urgent", input: "urgent", sink },
-      { priority: "front" },
-    );
+    queue.enqueue({ id: "candidate:urgent", input: "urgent", sink }, { priority: "front" });
     await flushMicrotasks();
 
     assert.deepEqual(started, ["active"]);
@@ -157,11 +154,7 @@ describe("candidate effect queue", () => {
     normalEffect.resolve("done");
     await flushMicrotasks();
 
-    assert.deepEqual(completed, [
-      "candidate:active",
-      "candidate:urgent",
-      "candidate:normal",
-    ]);
+    assert.deepEqual(completed, ["candidate:active", "candidate:urgent", "candidate:normal"]);
   });
 
   test("reset releases capacity without waiting for old active promises", async () => {

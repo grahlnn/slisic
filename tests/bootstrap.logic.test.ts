@@ -284,8 +284,7 @@ describe("getPlatform", () => {
 
 describe("rsbuild react runtime defines", () => {
   test("defines process.env.NODE_ENV so browser React runtime does not read an undefined process global", () => {
-    const definedNodeEnv =
-      rsbuildConfig.source?.define?.["process.env.NODE_ENV"];
+    const definedNodeEnv = rsbuildConfig.source?.define?.["process.env.NODE_ENV"];
 
     expect(typeof definedNodeEnv).toBe("string");
     expect(JSON.parse(definedNodeEnv as string)).toBeString();

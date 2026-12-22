@@ -1,4 +1,11 @@
 {
   "$schema": "./node_modules/oxfmt/configuration_schema.json",
-  "ignorePatterns": ["dist/**", ".tmp/**", "src/cmd/commands.ts"]
+  "ignorePatterns": [
+    "dist/**",
+    ".tmp/**",
+    ".forma/**",
+    "outputs/**",
+    "src-tauri/src/domain/playlist_playback/fixtures/native-region-core-generation163.json",
+    "src/cmd/commands.ts"
+  ]
 }

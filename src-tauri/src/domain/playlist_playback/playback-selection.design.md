@@ -140,7 +140,7 @@ selection, queue planning, recommendation fallback, refresh, and cancellation.
 - If no stable model exists, or symbolic traversal cannot produce a distinct
   embedded next track, the queue planner uses the already materialized
   playlist-scoped SQL random candidate window to compose `[current,
-  random_next]`.
+random_next]`.
 - `KeepCurrent` accepts only `symbolic_program` selection evidence as a complete
   recommendation. Service-owned SQL random fallback is an explicit
   queue-planning degradation path, not symbolic-program evidence.
