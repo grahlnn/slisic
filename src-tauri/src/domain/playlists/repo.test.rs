@@ -15,8 +15,9 @@ use super::repo::{
     load_liked_playlist_playback_track_sources, load_model_playlist_playback_track_sources,
     load_playlist_playback_track_sources, load_random_playlist_playback_track_sources,
     load_spectrum_music_context, music_occurrence_id, playlist_playback_owner_attempt_order,
-    project_music_loudness_identity, push_extra, remove_exclude, remove_extra,
-    set_collection_updates, set_music_liked_by_identity, set_music_loudness_profile_by_identity,
+    project_music_loudness_identity, push_extra, remove_exclude, remove_extra, repo_db_op_count,
+    reset_repo_db_op_count, set_collection_updates, set_music_liked_by_identity,
+    set_music_loudness_profile_by_identity, stored_exclude_owner_availability_table_name,
     trim_collection_music_ends_by_identity, update_music, upsert_collection, upsert_playlist,
     upsert_playlist_surface,
 };
@@ -6447,3 +6448,444 @@ fn real_generation163_all_msic_scope_matches_independent_db_projection() {
     });
     reset_db();
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, SurrealValue)]
+struct TestStoredExcludeOwnerAvailabilityRow {
+    owner_kind: String,
+    owner_url: String,
+    total_music_count: u32,
+    excluded_music_count: u32,
+}
+
+async fn load_all_stored_exclude_availability_rows_for_test()
+-> Vec<TestStoredExcludeOwnerAvailabilityRow> {
+    let db = get_db().expect("test db should be initialized");
+    let mut result = db
+        .query(
+            "SELECT owner_kind, owner_url, total_music_count, excluded_music_count
+             FROM $table;",
+        )
+        .bind((
+            "table",
+            Table::from(stored_exclude_owner_availability_table_name()),
+        ))
+        .await
+        .expect("availability query should succeed")
+        .check()
+        .expect("availability response should succeed");
+    let mut rows: Vec<TestStoredExcludeOwnerAvailabilityRow> =
+        result.take(0).expect("availability rows should decode");
+    rows.sort();
+    rows
+}
+
+fn synthetic_collection_with_groups(
+    collection_url: &str,
+    track_count: usize,
+    group_count: usize,
+) -> Collection {
+    let owner = collection_owner("Synthetic Bench", collection_url, "youtube/synthetic-bench");
+    let mut musics = Vec::with_capacity(track_count);
+    for idx in 0..track_count {
+        let group_idx = idx % group_count;
+        let group = Group {
+            name: format!("Group {group_idx}"),
+            url: format!("{collection_url}/group/{group_idx}"),
+            collection: owner.clone(),
+            folder: format!("group_{group_idx}"),
+        };
+        let url = format!("{collection_url}/track/{idx}");
+        let start_ms = 0;
+        let end_ms = 180_000;
+        musics.push(Music {
+            name: format!("Track {idx}"),
+            alias: format!("Track {idx}"),
+            occurrence_id: String::new(),
+            canonical_music_id: canonical_music_id_for_source(&url, start_ms, end_ms),
+            url,
+            group,
+            path: Some(format!("group_{group_idx}/track_{idx}.m4a")),
+            start_ms,
+            end_ms,
+            liked: false,
+            loudness_profile: None,
+        });
+    }
+
+    Collection {
+        name: owner.name,
+        url: owner.url,
+        folder: owner.folder,
+        musics,
+        last_updated: owner.last_updated,
+        enable_updates: owner.enable_updates,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SyntheticBenchMetrics {
+    upsert_queries: usize,
+    upsert_ms: u128,
+    add_exclude_queries: usize,
+    add_exclude_ms: u128,
+    remove_exclude_queries: usize,
+    remove_exclude_ms: u128,
+}
+
+async fn run_synthetic_collection_benchmark(
+    collection_url: &str,
+    track_count: usize,
+    group_count: usize,
+) -> (SyntheticBenchMetrics, Vec<TestStoredExcludeOwnerAvailabilityRow>) {
+    ensure_db().await;
+    let collection = synthetic_collection_with_groups(collection_url, track_count, group_count);
+    let saved = upsert_collection(&collection)
+        .await
+        .expect("initial synthetic collection upsert should succeed");
+
+    // Re-upsert an existing collection to measure steady-state update cost (including previous + next groups)
+    reset_repo_db_op_count();
+    let upsert_started = Instant::now();
+    let saved = upsert_collection(&saved)
+        .await
+        .expect("steady-state synthetic collection upsert should succeed");
+    let upsert_ms = upsert_started.elapsed().as_millis();
+    let upsert_queries = repo_db_op_count();
+
+    let target_music = saved.musics[0].clone();
+
+    reset_repo_db_op_count();
+    let add_started = Instant::now();
+    let add_result = add_exclude(target_music.clone())
+        .await
+        .expect("add_exclude should succeed");
+    let add_exclude_ms = add_started.elapsed().as_millis();
+    let add_exclude_queries = repo_db_op_count();
+    assert!(add_result.exclude_availability.fully_excluded_collection_urls.is_empty());
+    assert!(add_result.exclude_availability.fully_excluded_group_urls.is_empty());
+
+    let availability_after_add = load_all_stored_exclude_availability_rows_for_test().await;
+
+    reset_repo_db_op_count();
+    let remove_started = Instant::now();
+    let remove_result = remove_exclude(&target_music)
+        .await
+        .expect("remove_exclude should succeed");
+    let remove_exclude_ms = remove_started.elapsed().as_millis();
+    let remove_exclude_queries = repo_db_op_count();
+    assert!(remove_result.removed);
+
+    reset_db();
+    (
+        SyntheticBenchMetrics {
+            upsert_queries,
+            upsert_ms,
+            add_exclude_queries,
+            add_exclude_ms,
+            remove_exclude_queries,
+            remove_exclude_ms,
+        },
+        availability_after_add,
+    )
+}
+
+#[test]
+fn synthetic_collection_query_scaling_benchmark() {
+    let _lock = acquire_db_test_lock();
+    run_async(async {
+        let (m50, rows50) =
+            run_synthetic_collection_benchmark("https://example.com/bench-50", 50, 10).await;
+        let (m200, rows200) =
+            run_synthetic_collection_benchmark("https://example.com/bench-200", 200, 10).await;
+
+        eprintln!(
+            "[repo-bench-50x10] upsert_queries={} upsert_ms={} add_exclude_queries={} add_exclude_ms={} remove_exclude_queries={} remove_exclude_ms={}",
+            m50.upsert_queries,
+            m50.upsert_ms,
+            m50.add_exclude_queries,
+            m50.add_exclude_ms,
+            m50.remove_exclude_queries,
+            m50.remove_exclude_ms,
+        );
+        eprintln!(
+            "[repo-bench-200x10] upsert_queries={} upsert_ms={} add_exclude_queries={} add_exclude_ms={} remove_exclude_queries={} remove_exclude_ms={}",
+            m200.upsert_queries,
+            m200.upsert_ms,
+            m200.add_exclude_queries,
+            m200.add_exclude_ms,
+            m200.remove_exclude_queries,
+            m200.remove_exclude_ms,
+        );
+
+        assert_eq!(rows50.len(), 11);
+        assert_eq!(rows200.len(), 11);
+        assert_eq!(
+            m50.upsert_queries, m200.upsert_queries,
+            "upsert_collection query count must remain constant between 50-track and 200-track collections"
+        );
+        assert_eq!(
+            m50.add_exclude_queries, m200.add_exclude_queries,
+            "add_exclude query count must remain constant between 50-track and 200-track collections"
+        );
+        assert_eq!(
+            m50.remove_exclude_queries, m200.remove_exclude_queries,
+            "remove_exclude query count must remain constant between 50-track and 200-track collections"
+        );
+
+        let expected_rows = |collection_url: &str, track_count: u32| {
+            let mut rows = Vec::with_capacity(11);
+            rows.push(TestStoredExcludeOwnerAvailabilityRow {
+                owner_kind: "collection".to_string(),
+                owner_url: collection_url.to_string(),
+                total_music_count: track_count,
+                excluded_music_count: 1,
+            });
+            let per_group = track_count / 10;
+            for group_idx in 0..10 {
+                rows.push(TestStoredExcludeOwnerAvailabilityRow {
+                    owner_kind: "group".to_string(),
+                    owner_url: format!("{collection_url}/group/{group_idx}"),
+                    total_music_count: per_group,
+                    excluded_music_count: if group_idx == 0 { 1 } else { 0 },
+                });
+            }
+            rows.sort();
+            rows
+        };
+
+        assert_eq!(
+            rows50,
+            expected_rows("https://example.com/bench-50", 50),
+            "50-track StoredExcludeOwnerAvailability rows must match exact counts"
+        );
+        assert_eq!(
+            rows200,
+            expected_rows("https://example.com/bench-200", 200),
+            "200-track StoredExcludeOwnerAvailability rows must match exact counts"
+        );
+    });
+}
+
+#[test]
+fn batched_upsert_and_exclude_preserve_availability_and_evidence_without_per_track_loops() {
+    let _lock = acquire_db_test_lock();
+    run_async(async {
+        ensure_db().await;
+
+        let collection_a_url = "https://example.com/regression-col-a";
+        let collection_b_url = "https://example.com/regression-col-b";
+        let shared_track_url = "https://example.com/shared-track";
+        let valid_profile = LoudnessProfile::from_integrated_lufs(-13.5)
+            .expect("valid loudness profile should construct");
+        let invalid_profile = LoudnessProfile {
+            integrated_lufs: 0.0,
+            true_peak_dbtp: Some(-1.0),
+            lra: Some(3.0),
+            short_lufs_p50: None,
+            short_lufs_p80: None,
+            short_lufs_p95: None,
+            short_lufs_max: None,
+            presence_db: None,
+            model_adjustment_db: None,
+        };
+        assert!(valid_profile.is_valid());
+        assert!(!invalid_profile.is_valid());
+
+        let owner_a = collection_owner("Col A", collection_a_url, "youtube/col-a");
+        let group_a0 = Group {
+            name: "Group A0".to_string(),
+            url: format!("{collection_a_url}/group/0"),
+            collection: owner_a.clone(),
+            folder: "group_a0".to_string(),
+        };
+        let group_a1 = Group {
+            name: "Group A1".to_string(),
+            url: format!("{collection_a_url}/group/1"),
+            collection: owner_a.clone(),
+            folder: "group_a1".to_string(),
+        };
+
+        let shared_canonical_id = canonical_music_id_for_source(shared_track_url, 0, 120_000);
+        let invalid_loudness_url = "https://example.com/invalid-loudness-track";
+        let invalid_canonical_id = canonical_music_id_for_source(invalid_loudness_url, 0, 120_000);
+
+        let collection_a = Collection {
+            name: owner_a.name.clone(),
+            url: owner_a.url.clone(),
+            folder: owner_a.folder.clone(),
+            musics: vec![
+                Music {
+                    name: "Shared Track".to_string(),
+                    alias: "Shared Track".to_string(),
+                    occurrence_id: String::new(),
+                    canonical_music_id: shared_canonical_id.clone(),
+                    url: shared_track_url.to_string(),
+                    group: group_a0.clone(),
+                    path: Some("group_a0/shared.m4a".to_string()),
+                    start_ms: 0,
+                    end_ms: 120_000,
+                    liked: true,
+                    loudness_profile: Some(valid_profile.clone()),
+                },
+                Music {
+                    name: "Invalid Loudness Track".to_string(),
+                    alias: "Invalid Loudness Track".to_string(),
+                    occurrence_id: String::new(),
+                    canonical_music_id: invalid_canonical_id.clone(),
+                    url: invalid_loudness_url.to_string(),
+                    group: group_a1.clone(),
+                    path: Some("group_a1/invalid.m4a".to_string()),
+                    start_ms: 0,
+                    end_ms: 120_000,
+                    liked: false,
+                    loudness_profile: Some(invalid_profile),
+                },
+            ],
+            last_updated: owner_a.last_updated.clone(),
+            enable_updates: owner_a.enable_updates,
+        };
+        let saved_a = upsert_collection(&collection_a)
+            .await
+            .expect("collection A should save");
+
+        // Collection B reuses both canonical IDs with liked=false and loudness_profile=None.
+        // Batched inheritance must inherit liked=true + valid_profile for shared track,
+        // and must NOT inherit the invalid loudness profile.
+        let owner_b = collection_owner("Col B", collection_b_url, "youtube/col-b");
+        let group_b0 = Group {
+            name: "Group B0".to_string(),
+            url: format!("{collection_b_url}/group/0"),
+            collection: owner_b.clone(),
+            folder: "group_b0".to_string(),
+        };
+        let collection_b = Collection {
+            name: owner_b.name.clone(),
+            url: owner_b.url.clone(),
+            folder: owner_b.folder.clone(),
+            musics: vec![
+                Music {
+                    name: "Shared Track Copy".to_string(),
+                    alias: "Shared Track Copy".to_string(),
+                    occurrence_id: String::new(),
+                    canonical_music_id: shared_canonical_id.clone(),
+                    url: shared_track_url.to_string(),
+                    group: group_b0.clone(),
+                    path: Some("group_b0/shared.m4a".to_string()),
+                    start_ms: 0,
+                    end_ms: 120_000,
+                    liked: false,
+                    loudness_profile: None,
+                },
+                Music {
+                    name: "Invalid Loudness Copy".to_string(),
+                    alias: "Invalid Loudness Copy".to_string(),
+                    occurrence_id: String::new(),
+                    canonical_music_id: invalid_canonical_id.clone(),
+                    url: invalid_loudness_url.to_string(),
+                    group: group_b0.clone(),
+                    path: Some("group_b0/invalid.m4a".to_string()),
+                    start_ms: 0,
+                    end_ms: 120_000,
+                    liked: false,
+                    loudness_profile: None,
+                },
+            ],
+            last_updated: owner_b.last_updated.clone(),
+            enable_updates: owner_b.enable_updates,
+        };
+        let saved_b = upsert_collection(&collection_b)
+            .await
+            .expect("collection B should save");
+
+        assert!(saved_b.musics[0].liked, "liked status must be inherited in batch");
+        assert_eq!(
+            saved_b.musics[0].loudness_profile,
+            Some(valid_profile),
+            "valid loudness profile must be inherited in batch"
+        );
+        assert!(!saved_b.musics[1].liked);
+        assert_eq!(
+            saved_b.musics[1].loudness_profile, None,
+            "invalid loudness profile must be filtered out during batched inheritance"
+        );
+
+        // Excluding the shared track updates both collections and both affected groups once.
+        let add_res = add_exclude(saved_a.musics[0].clone())
+            .await
+            .expect("excluding shared track should succeed");
+        assert_eq!(
+            add_res.exclude_availability.fully_excluded_group_urls,
+            vec![group_a0.url.clone()]
+        );
+        assert!(
+            add_res
+                .exclude_availability
+                .fully_excluded_collection_urls
+                .is_empty()
+        );
+
+        let mut expected_after_exclude = vec![
+            TestStoredExcludeOwnerAvailabilityRow {
+                owner_kind: "collection".to_string(),
+                owner_url: collection_a_url.to_string(),
+                total_music_count: 2,
+                excluded_music_count: 1,
+            },
+            TestStoredExcludeOwnerAvailabilityRow {
+                owner_kind: "collection".to_string(),
+                owner_url: collection_b_url.to_string(),
+                total_music_count: 2,
+                excluded_music_count: 1,
+            },
+            TestStoredExcludeOwnerAvailabilityRow {
+                owner_kind: "group".to_string(),
+                owner_url: group_a0.url.clone(),
+                total_music_count: 1,
+                excluded_music_count: 1,
+            },
+            TestStoredExcludeOwnerAvailabilityRow {
+                owner_kind: "group".to_string(),
+                owner_url: group_a1.url.clone(),
+                total_music_count: 1,
+                excluded_music_count: 0,
+            },
+            TestStoredExcludeOwnerAvailabilityRow {
+                owner_kind: "group".to_string(),
+                owner_url: group_b0.url.clone(),
+                total_music_count: 2,
+                excluded_music_count: 1,
+            },
+        ];
+        expected_after_exclude.sort();
+        assert_eq!(
+            load_all_stored_exclude_availability_rows_for_test().await,
+            expected_after_exclude
+        );
+
+        // Removing group_a1's track from collection A refreshes group_a1 (via previous_group_ids)
+        // to total_music_count=0, excluded_music_count=0.
+        let mut trimmed_a = saved_a.clone();
+        trimmed_a.musics.retain(|music| music.group.url != group_a1.url);
+        upsert_collection(&trimmed_a)
+            .await
+            .expect("trimming collection A should succeed");
+
+        let rows_after_trim = load_all_stored_exclude_availability_rows_for_test().await;
+        let group_a1_row = rows_after_trim
+            .iter()
+            .find(|row| row.owner_kind == "group" && row.owner_url == group_a1.url)
+            .expect("group A1 availability row should be refreshed to 0/0 while group exists");
+        assert_eq!(group_a1_row.total_music_count, 0);
+        assert_eq!(group_a1_row.excluded_music_count, 0);
+
+        let col_a_row = rows_after_trim
+            .iter()
+            .find(|row| row.owner_kind == "collection" && row.owner_url == collection_a_url)
+            .expect("collection A availability row should exist");
+        assert_eq!(col_a_row.total_music_count, 1);
+        assert_eq!(col_a_row.excluded_music_count, 1);
+
+        reset_db();
+    });
+}
+
