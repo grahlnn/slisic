@@ -14,9 +14,9 @@ use super::repo::{
     list_config_library, list_musics_by_file_path, list_playlists,
     load_liked_playlist_playback_track_sources, load_model_playlist_playback_track_sources,
     load_playlist_playback_track_sources, load_random_playlist_playback_track_sources,
-    load_spectrum_music_context, music_occurrence_id, playlist_playback_owner_attempt_order,
-    project_music_loudness_identity, push_extra, remove_exclude, remove_extra,
-    set_collection_updates, set_music_liked_by_identity, set_music_loudness_profile_by_identity,
+    load_spectrum_music_context, music_occurrence_id, playback_loader_query_count,
+    playlist_playback_owner_attempt_order, project_music_loudness_identity, push_extra,
+    remove_exclude, remove_extra, reset_playback_loader_query_count, set_collection_updates, set_music_liked_by_identity, set_music_loudness_profile_by_identity,
     trim_collection_music_ends_by_identity, update_music, upsert_collection, upsert_playlist,
     upsert_playlist_surface,
 };
@@ -6448,6 +6448,443 @@ fn real_generation163_all_msic_scope_matches_independent_db_projection() {
     reset_db();
 }
 
+struct SeededPlaybackFixture {
+    selection: PlaylistPlaybackSelection,
+    expected_ordered_ids: Vec<(String, String, String, String)>,
+    expected_liked_ids: Vec<(String, String, String, String)>,
+    excluded_canonical_ids: HashSet<String>,
+}
+
+async fn seed_multi_owner_playback_fixture(
+    collection_track_count_per_collection: usize,
+    group_track_count_per_group: usize,
+    extra_track_count: usize,
+) -> SeededPlaybackFixture {
+    ensure_db().await;
+    bootstrap_playlist_read_schema().await;
+
+    let mut excluded_canonical_ids = HashSet::new();
+    let mut selected_collections = Vec::new();
+    let mut selected_groups = Vec::new();
+    let mut selected_extra = Vec::new();
+
+    // 2 selected collections, each with 2 groups
+    for col_idx in 0..2 {
+        let col_url = format!("https://example.com/bench-col-{col_idx}");
+        let col_folder = format!("youtube/bench-col-{col_idx}");
+        let col_name = format!("Bench Col {col_idx}");
+        let owner = collection_owner(&col_name, &col_url, &col_folder);
+        let mut musics = Vec::with_capacity(collection_track_count_per_collection);
+
+        for track_idx in 0..collection_track_count_per_collection {
+            let group_idx = track_idx % 2;
+            let group = Group {
+                name: format!("Col {col_idx} Group {group_idx}"),
+                url: format!("{col_url}#group-{group_idx}"),
+                collection: owner.clone(),
+                folder: format!("group-{group_idx}"),
+            };
+            let track_name = format!("col{col_idx}-track-{track_idx:03}");
+            let mut music = named_music(&track_name, group, &format!("{track_name}.m4a"));
+            music.liked = track_idx % 5 == 0;
+            if track_idx % 10 == 3 {
+                excluded_canonical_ids.insert(music.canonical_music_id.clone());
+            }
+            musics.push(music);
+        }
+
+        let collection = Collection {
+            name: col_name,
+            url: col_url,
+            folder: col_folder,
+            musics,
+            last_updated: "2026-04-12T00:00:00+00:00".to_string(),
+            enable_updates: Some(false),
+        };
+        let saved = upsert_collection(&collection)
+            .await
+            .expect("selected collection should save");
+        selected_collections.push(saved);
+    }
+
+    // 3rd collection whose 2 groups are selected directly as playlist groups
+    {
+        let col_url = "https://example.com/bench-group-col".to_string();
+        let col_folder = "youtube/bench-group-col".to_string();
+        let col_name = "Bench Group Col".to_string();
+        let owner = collection_owner(&col_name, &col_url, &col_folder);
+        let mut musics = Vec::with_capacity(group_track_count_per_group * 2);
+
+        for group_idx in 0..2 {
+            let group = Group {
+                name: format!("Selected Group {group_idx}"),
+                url: format!("{col_url}#selected-group-{group_idx}"),
+                collection: owner.clone(),
+                folder: format!("selected-group-{group_idx}"),
+            };
+            selected_groups.push(group.clone());
+
+            for track_idx in 0..group_track_count_per_group {
+                let track_name = format!("grp{group_idx}-track-{track_idx:03}");
+                let mut music =
+                    named_music(&track_name, group.clone(), &format!("{track_name}.m4a"));
+                music.liked = track_idx % 5 == 0;
+                if track_idx % 10 == 4 {
+                    excluded_canonical_ids.insert(music.canonical_music_id.clone());
+                }
+                musics.push(music);
+            }
+        }
+
+        let group_collection = Collection {
+            name: col_name,
+            url: col_url,
+            folder: col_folder,
+            musics,
+            last_updated: "2026-04-12T00:00:00+00:00".to_string(),
+            enable_updates: Some(false),
+        };
+        upsert_collection(&group_collection)
+            .await
+            .expect("group source collection should save");
+    }
+
+    // 4th collection providing extra tracks
+    {
+        let col_url = "https://example.com/bench-extra-col".to_string();
+        let col_folder = "youtube/bench-extra-col".to_string();
+        let col_name = "Bench Extra Col".to_string();
+        let owner = collection_owner(&col_name, &col_url, &col_folder);
+        let mut musics = Vec::with_capacity(extra_track_count);
+
+        for track_idx in 0..extra_track_count {
+            let group_idx = track_idx % 2;
+            let group = Group {
+                name: format!("Extra Group {group_idx}"),
+                url: format!("{col_url}#extra-group-{group_idx}"),
+                collection: owner.clone(),
+                folder: format!("extra-group-{group_idx}"),
+            };
+            let track_name = format!("extra-track-{track_idx:03}");
+            let mut music = named_music(&track_name, group, &format!("{track_name}.m4a"));
+            music.liked = track_idx % 5 == 0;
+            if track_idx % 10 == 5 {
+                excluded_canonical_ids.insert(music.canonical_music_id.clone());
+            }
+            musics.push(music);
+        }
+
+        let extra_collection = Collection {
+            name: col_name,
+            url: col_url,
+            folder: col_folder,
+            musics,
+            last_updated: "2026-04-12T00:00:00+00:00".to_string(),
+            enable_updates: Some(false),
+        };
+        let saved = upsert_collection(&extra_collection)
+            .await
+            .expect("extra source collection should save");
+        selected_extra.extend(saved.musics);
+    }
+
+    let playlist = PlayList {
+        name: "Bench Multi-Owner Playlist".to_string(),
+        collections: selected_collections.clone(),
+        groups: selected_groups.clone(),
+        extra: selected_extra.clone(),
+        created_at: AutoFill::pending(),
+    };
+    upsert_playlist(&playlist, None)
+        .await
+        .expect("benchmark playlist should save");
+
+    // Persist exclusions for all tracks marked excluded
+    let mut all_musics = Vec::new();
+    for col in &selected_collections {
+        all_musics.extend(col.musics.iter().cloned());
+    }
+    let group_col = get_collection_by_url("https://example.com/bench-group-col")
+        .await
+        .expect("group collection lookup should succeed")
+        .expect("group collection should exist");
+    all_musics.extend(group_col.musics.iter().cloned());
+    all_musics.extend(selected_extra.iter().cloned());
+
+    for music in &all_musics {
+        if excluded_canonical_ids.contains(&music.canonical_music_id) {
+            add_exclude(music.clone())
+                .await
+                .expect("exclude should save");
+        }
+    }
+
+    let selection = get_playlist_playback_selection_by_name(&playlist.name)
+        .await
+        .expect("selection lookup should succeed")
+        .expect("benchmark playlist selection should exist");
+
+    // Build expected non-excluded track signatures in deterministic order
+    let mut expected_ordered_ids = Vec::new();
+    let mut expected_liked_ids = Vec::new();
+    let mut push_if_included = |folder: &str, music: &Music| {
+        if excluded_canonical_ids.contains(&music.canonical_music_id) {
+            return;
+        }
+        let sig = (
+            folder.to_string(),
+            music.canonical_music_id.clone(),
+            music.group.name.clone(),
+            music.group.collection.url.clone(),
+        );
+        expected_ordered_ids.push(sig.clone());
+        if music.liked {
+            expected_liked_ids.push(sig);
+        }
+    };
+
+    for col in &selected_collections {
+        for music in &col.musics {
+            push_if_included(&col.folder, music);
+        }
+    }
+    for group in &selected_groups {
+        for music in &group_col.musics {
+            if music.group.url == group.url {
+                push_if_included(&group_col.folder, music);
+            }
+        }
+    }
+    for music in &selected_extra {
+        push_if_included("youtube/bench-extra-col", music);
+    }
+
+    SeededPlaybackFixture {
+        selection,
+        expected_ordered_ids,
+        expected_liked_ids,
+        excluded_canonical_ids,
+    }
+}
+
+fn playback_source_signature(
+    source: &PlaylistPlaybackTrackSource,
+) -> (String, String, String, String) {
+    (
+        source.collection_folder.clone(),
+        source.music.canonical_music_id.clone(),
+        source.music.group.name.clone(),
+        source.music.group.collection.url.clone(),
+    )
+}
+
+fn percentile_ms(samples_ms: &[f64], percentile: f64) -> f64 {
+    let mut sorted = samples_ms.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((sorted.len().saturating_sub(1)) as f64 * percentile).round() as usize;
+    sorted[idx.min(sorted.len().saturating_sub(1))]
+}
+
+#[test]
+fn batched_playback_loaders_preserve_order_exclusions_and_limits() {
+    let _guard = acquire_db_test_lock();
+
+    run_async(async {
+        let fixture = seed_multi_owner_playback_fixture(6, 6, 6).await;
+
+        let all_sources = load_playlist_playback_track_sources(&fixture.selection, 100)
+            .await
+            .expect("deterministic playback sources should load");
+        let actual_signatures = all_sources
+            .iter()
+            .map(playback_source_signature)
+            .collect::<Vec<_>>();
+        assert_eq!(actual_signatures.len(), fixture.expected_ordered_ids.len());
+        assert_eq!(
+            actual_signatures.iter().cloned().collect::<BTreeSet<_>>(),
+            fixture
+                .expected_ordered_ids
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            "all non-excluded collection, group, and extra tracks should be returned"
+        );
+        for source in &all_sources {
+            assert!(
+                !fixture
+                    .excluded_canonical_ids
+                    .contains(&source.music.canonical_music_id),
+                "excluded canonical id should never appear in deterministic sources"
+            );
+        }
+        // Verify collection sources precede group sources which precede extra sources
+        let mut phase = 0u8;
+        for source in &all_sources {
+            let next_phase = if source.collection_folder.starts_with("youtube/bench-col-") {
+                0
+            } else if source.collection_folder == "youtube/bench-group-col" {
+                1
+            } else {
+                2
+            };
+            assert!(
+                next_phase >= phase,
+                "owner domain ordering (collections -> groups -> extra) must be preserved"
+            );
+            phase = next_phase;
+        }
+        // Extra tracks preserve exact selection.extra order
+        let actual_extra_ids = all_sources
+            .iter()
+            .filter(|source| source.collection_folder == "youtube/bench-extra-col")
+            .map(playback_source_signature)
+            .collect::<Vec<_>>();
+        let expected_extra_ids = fixture
+            .expected_ordered_ids
+            .iter()
+            .filter(|(folder, _, _, _)| folder == "youtube/bench-extra-col")
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(actual_extra_ids, expected_extra_ids);
+
+        // Verify limit bound
+        let limited_sources = load_playlist_playback_track_sources(&fixture.selection, 7)
+            .await
+            .expect("limited playback sources should load");
+        assert_eq!(limited_sources.len(), 7);
+        assert_eq!(
+            limited_sources
+                .iter()
+                .map(playback_source_signature)
+                .collect::<Vec<_>>(),
+            actual_signatures[..7].to_vec(),
+            "limited load must return exact prefix of full load"
+        );
+
+        // Verify liked loader
+        let liked_sources = load_liked_playlist_playback_track_sources(&fixture.selection, 100)
+            .await
+            .expect("liked playback sources should load");
+        assert_eq!(
+            liked_sources
+                .iter()
+                .map(playback_source_signature)
+                .collect::<BTreeSet<_>>(),
+            fixture
+                .expected_liked_ids
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            "liked loader must return exact non-excluded liked tracks"
+        );
+
+        // Verify random loader
+        let expected_set = fixture
+            .expected_ordered_ids
+            .iter()
+            .cloned()
+            .collect::<HashSet<_>>();
+        let random_sources = load_random_playlist_playback_track_sources(&fixture.selection, 12)
+            .await
+            .expect("random playback sources should load");
+        assert!(!random_sources.is_empty());
+        assert!(random_sources.len() <= 12);
+        let mut seen_random = HashSet::new();
+        for source in &random_sources {
+            assert!(
+                !fixture
+                    .excluded_canonical_ids
+                    .contains(&source.music.canonical_music_id),
+                "excluded canonical id should never appear in random sources"
+            );
+            let sig = playback_source_signature(source);
+            assert!(
+                expected_set.contains(&sig),
+                "random source must belong to seeded non-excluded scope"
+            );
+            assert!(
+                seen_random.insert(source.music.canonical_music_id.clone()),
+                "random sources must be deduplicated"
+            );
+        }
+
+        reset_db();
+    });
+}
+
+#[test]
+fn benchmark_playback_loaders_seeded_100_track_fixture() {
+    let _guard = acquire_db_test_lock();
+
+    run_async(async {
+        // 2*20 collection tracks + 2*20 group tracks + 20 extra tracks = 100 total tracks
+        let fixture = seed_multi_owner_playback_fixture(20, 20, 20).await;
+        assert_eq!(fixture.excluded_canonical_ids.len(), 10);
+        assert_eq!(fixture.expected_ordered_ids.len(), 90);
+
+        // Warmup
+        let _ = load_playlist_playback_track_sources(&fixture.selection, 100)
+            .await
+            .expect("warmup deterministic load should succeed");
+        let _ = load_random_playlist_playback_track_sources(&fixture.selection, 32)
+            .await
+            .expect("warmup random load should succeed");
+
+        const ITERATIONS: usize = 15;
+        let mut det_latencies_ms = Vec::with_capacity(ITERATIONS);
+        let mut det_queries = 0usize;
+        for _ in 0..ITERATIONS {
+            reset_playback_loader_query_count();
+            let started = Instant::now();
+            let sources = load_playlist_playback_track_sources(&fixture.selection, 100)
+                .await
+                .expect("deterministic benchmark load should succeed");
+            det_latencies_ms.push(started.elapsed().as_secs_f64() * 1_000.0);
+            det_queries = playback_loader_query_count();
+            assert_eq!(sources.len(), 90);
+        }
+
+        let mut rand_latencies_ms = Vec::with_capacity(ITERATIONS);
+        let mut rand_query_samples = Vec::with_capacity(ITERATIONS);
+        for _ in 0..ITERATIONS {
+            reset_playback_loader_query_count();
+            let started = Instant::now();
+            let sources = load_random_playlist_playback_track_sources(&fixture.selection, 32)
+                .await
+                .expect("random benchmark load should succeed");
+            rand_latencies_ms.push(started.elapsed().as_secs_f64() * 1_000.0);
+            rand_query_samples.push(playback_loader_query_count());
+            assert_eq!(sources.len(), 32);
+        }
+
+        let rand_queries_avg =
+            rand_query_samples.iter().sum::<usize>() as f64 / rand_query_samples.len() as f64;
+        let rand_queries_max = *rand_query_samples.iter().max().unwrap_or(&0);
+        eprintln!(
+            "[playback-loader-bench] tracks=100 excluded=10 det_queries={} det_p50_ms={:.2} det_p95_ms={:.2} rand_queries_avg={:.1} rand_queries_max={} rand_p50_ms={:.2} rand_p95_ms={:.2}",
+            det_queries,
+            percentile_ms(&det_latencies_ms, 0.50),
+            percentile_ms(&det_latencies_ms, 0.95),
+            rand_queries_avg,
+            rand_queries_max,
+            percentile_ms(&rand_latencies_ms, 0.50),
+            percentile_ms(&rand_latencies_ms, 0.95),
+        );
+
+        // 2 collections * 4 queries + 2 groups * 3 queries + 1 extra domain * 5 queries = 19
+        assert_eq!(
+            det_queries, 19,
+            "deterministic loader must stay O(1) queries per owner batch regardless of track count"
+        );
+        assert!(
+            rand_queries_max <= 19,
+            "random loader must stay O(1) queries per probed owner batch (got {rand_queries_max})"
+        );
+
+        reset_db();
+    });
+}
+
 fn collection_with_tracks_across_groups(
     url: &str,
     group_count: usize,
@@ -6751,4 +7188,3 @@ fn schema_bootstrap_memoization_resets_across_reinit_db() {
         reset_db();
     });
 }
-

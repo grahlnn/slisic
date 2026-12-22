@@ -2575,12 +2575,13 @@ async fn load_random_playlist_track_resolution_window(
         .await?
         .ok_or_else(|| anyhow!("playlist `{playlist_name}` not found"))?;
     let save_root = meta_service::resolve_save_root(app).await?;
-    let sources = load_random_playlist_playback_track_sources(&selection, limit).await?;
-    let liked_sources = playlist_repo::load_liked_playlist_playback_track_sources(
-        &selection,
-        PLAYLIST_PLAYBACK_LIKED_CANDIDATE_LIMIT,
-    )
-    .await?;
+    let (sources, liked_sources) = tokio::try_join!(
+        load_random_playlist_playback_track_sources(&selection, limit),
+        playlist_repo::load_liked_playlist_playback_track_sources(
+            &selection,
+            PLAYLIST_PLAYBACK_LIKED_CANDIDATE_LIMIT,
+        ),
+    )?;
     let sources = merge_playlist_playback_track_sources(sources, liked_sources);
     let resolution = resolve_playlist_playback_source_resolution(&selection, sources, &save_root);
 
@@ -2614,12 +2615,13 @@ async fn load_playlist_track_resolution_window(
         .await?
         .ok_or_else(|| anyhow!("playlist `{playlist_name}` not found"))?;
     let save_root = meta_service::resolve_save_root(app).await?;
-    let sources = playlist_repo::load_playlist_playback_track_sources(&selection, limit).await?;
-    let liked_sources = playlist_repo::load_liked_playlist_playback_track_sources(
-        &selection,
-        PLAYLIST_PLAYBACK_LIKED_CANDIDATE_LIMIT,
-    )
-    .await?;
+    let (sources, liked_sources) = tokio::try_join!(
+        playlist_repo::load_playlist_playback_track_sources(&selection, limit),
+        playlist_repo::load_liked_playlist_playback_track_sources(
+            &selection,
+            PLAYLIST_PLAYBACK_LIKED_CANDIDATE_LIMIT,
+        ),
+    )?;
     let sources = merge_playlist_playback_track_sources(sources, liked_sources);
     let resolution = resolve_playlist_playback_source_resolution(&selection, sources, &save_root);
 
