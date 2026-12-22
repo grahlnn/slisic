@@ -13,3 +13,7 @@ mod binaries_test;
 #[cfg(test)]
 #[path = "core.test.rs"]
 mod core_test;
+
+#[cfg(test)]
+#[path = "file.test.rs"]
+mod file_test;

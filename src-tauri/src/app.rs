@@ -212,7 +212,12 @@ pub fn run() {
             block_in_place(|| {
                 block_on(async move {
                     let local_data_dir = handle.path().app_local_data_dir()?;
-                    std::fs::create_dir_all(&local_data_dir)?;
+                    utils::file::ensure_owner_only_dir(&local_data_dir)?;
+                    let credentials_dir = local_data_dir.join("credentials");
+                    utils::file::harden_existing_owner_only_dir(&credentials_dir)?;
+                    utils::file::harden_existing_owner_only_file(
+                        &credentials_dir.join("youtube.cookies.txt"),
+                    )?;
                     let db_path = local_data_dir.join(utils::core::APP_DB_FILE_NAME);
                     let database_existed_before_startup = db_path.exists();
                     log::info!(
