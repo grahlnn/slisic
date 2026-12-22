@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
+import { useMotionPreference } from "./motionPreference";
 import fragShader from "../shaders/holo-button/fragment.glsl";
 import vertShader from "../shaders/holo-button/vertex.glsl";
 
@@ -58,11 +59,6 @@ class HoloFluidController {
   constructor(button: HTMLButtonElement, canvas: HTMLCanvasElement) {
     this.button = button;
     this.canvas = canvas;
-
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      this.canvas.style.display = "none";
-      return;
-    }
 
     const gl = this.canvas.getContext("webgl", {
       alpha: true,
@@ -383,6 +379,7 @@ export function HoloButton({
 }: HoloButtonProps) {
   const buttonRef = useRef<HTMLButtonElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const { reducedMotion } = useMotionPreference();
 
   useEffect(() => {
     const button = buttonRef.current;
@@ -392,9 +389,15 @@ export function HoloButton({
       return;
     }
 
+    if (reducedMotion) {
+      canvas.style.display = "none";
+      return;
+    }
+
+    canvas.style.display = "";
     const controller = new HoloFluidController(button, canvas);
     return () => controller.destroy();
-  }, []);
+  }, [reducedMotion]);
 
   return (
     <button
@@ -403,7 +406,7 @@ export function HoloButton({
       type={type}
       aria-label={ariaLabel ?? (label || undefined)}
       className={cn(
-        "group relative isolate inline-flex items-center justify-center overflow-hidden whitespace-nowrap select-none outline-none",
+        "group relative isolate inline-flex items-center justify-center overflow-hidden whitespace-nowrap select-none",
         "transform-[translateZ(0)] will-change-transform",
         className,
       )}

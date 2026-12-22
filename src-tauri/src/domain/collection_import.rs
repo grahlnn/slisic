@@ -2620,7 +2620,7 @@ pub(crate) async fn repair_stale_single_source_collections(save_root: &Path) -> 
     let mut repaired = 0;
     let mut tasks_by_collection = std::collections::HashMap::<String, Vec<DownloadTask>>::new();
 
-    for task in download_repo::list_tasks().await? {
+    for task in download_repo::list_single_source_collection_tasks().await? {
         if task.source_kind != Some(CollectionSourceKind::Single) {
             continue;
         }
@@ -2910,6 +2910,16 @@ fn collection_from_manifest(
     manifest: CollectionManifest,
     local_audio_files: &[LocalAudioFile],
 ) -> Result<Collection> {
+    if manifest.collection.enable_updates == Some(true) {
+        crate::domain::downloads::planning::parse_download_url(&manifest.collection.url).map_err(
+            |error| {
+                anyhow::anyhow!(
+                    "collection manifest with enable_updates enabled requires a valid http/https collection.url: {error}"
+                )
+            },
+        )?;
+    }
+
     let local_files_by_path = local_audio_files
         .iter()
         .map(|file| (file.relative_path.clone(), file))

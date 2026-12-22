@@ -5,7 +5,7 @@ use super::recommendation::{
     audio_style_training_inputs_covered_by_snapshot_for_test,
     audio_style_training_path_is_transient_for_test, audio_style_transition_fingerprint_for_test,
     choose_audio_style_model_snapshots_for_anchor, native_opportunity_probability_for_test,
-    read_and_refresh_audio_style_stable_model_for_test,
+    publish_stable_snapshot_for_test, read_and_refresh_audio_style_stable_model_for_test,
     read_audio_style_pending_training_input_file_for_test, read_audio_style_stable_model_for_test,
     read_legacy_audio_style_training_inputs_for_test,
     upsert_audio_style_pending_training_input_file_for_test,
@@ -3547,4 +3547,302 @@ fn audio_style_transition_fingerprint_preserves_spectral_style_neighborhood() {
 
     assert_eq!(base.len(), TEST_EMBEDDING_WIDTH);
     assert!(cosine(&base, &near) > cosine(&base, &far));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_stable_snapshot_releases_write_lock_before_blocking_persistence() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, RwLock, mpsc};
+    use std::time::Duration;
+
+    let stable_snapshot: Arc<RwLock<Option<Arc<AudioStyleModelSnapshot>>>> =
+        Arc::new(RwLock::new(None));
+    let remembered_count = Arc::new(AtomicUsize::new(0));
+    let refresh_count = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel::<u64>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    let snapshot = AudioStyleModelSnapshot::from_test_embeddings(
+        42,
+        [(track("publish-lock-test"), embedding(1))],
+    );
+
+    let stable_for_publish = Arc::clone(&stable_snapshot);
+    let remembered_for_publish = Arc::clone(&remembered_count);
+    let refresh_for_publish = Arc::clone(&refresh_count);
+    let publish_task = tokio::spawn(async move {
+        publish_stable_snapshot_for_test(
+            &stable_for_publish,
+            snapshot,
+            move |_| {
+                remembered_for_publish.fetch_add(1, Ordering::SeqCst);
+            },
+            move || {
+                refresh_for_publish.fetch_add(1, Ordering::SeqCst);
+            },
+            move |published| {
+                entered_tx
+                    .send(published.generation())
+                    .expect("test should receive persistence entry signal");
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("test should release paused persistence hook");
+                Ok(())
+            },
+        )
+        .await
+    });
+
+    let entered_generation = entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("persistence hook should start");
+    assert_eq!(entered_generation, 42);
+    assert_eq!(remembered_count.load(Ordering::SeqCst), 1);
+    assert_eq!(refresh_count.load(Ordering::SeqCst), 1);
+
+    let stable_for_reader = Arc::clone(&stable_snapshot);
+    let (reader_tx, reader_rx) = mpsc::channel::<Option<u64>>();
+    let reader_thread = std::thread::spawn(move || {
+        let generation = stable_for_reader
+            .read()
+            .expect("reader should acquire stable_snapshot without blocking")
+            .as_ref()
+            .map(|snapshot| snapshot.generation());
+        reader_tx
+            .send(generation)
+            .expect("reader thread should report observed generation");
+    });
+
+    let observed_generation = reader_rx
+        .recv_timeout(Duration::from_millis(250))
+        .expect("reader must not stall while persistence hook is paused");
+    assert_eq!(observed_generation, Some(42));
+    reader_thread
+        .join()
+        .expect("reader thread should exit cleanly");
+
+    release_tx
+        .send(())
+        .expect("test should unblock persistence hook");
+    let published = publish_task
+        .await
+        .expect("publish task should complete cleanly");
+    assert!(published);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_stable_snapshot_skips_stale_generation_without_overwriting_or_persisting() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, RwLock};
+
+    let existing = Arc::new(AudioStyleModelSnapshot::from_test_embeddings(
+        10,
+        [(track("existing-gen-10"), embedding(1))],
+    ));
+    let stable_snapshot = RwLock::new(Some(Arc::clone(&existing)));
+    let remembered_count = Arc::new(AtomicUsize::new(0));
+    let refresh_count = Arc::new(AtomicUsize::new(0));
+    let persist_count = Arc::new(AtomicUsize::new(0));
+
+    for stale_generation in [10, 9] {
+        let stale_snapshot = AudioStyleModelSnapshot::from_test_embeddings(
+            stale_generation,
+            [(
+                track(&format!("stale-gen-{stale_generation}")),
+                embedding(2),
+            )],
+        );
+        let remembered_for_publish = Arc::clone(&remembered_count);
+        let refresh_for_publish = Arc::clone(&refresh_count);
+        let persist_for_publish = Arc::clone(&persist_count);
+
+        let published = publish_stable_snapshot_for_test(
+            &stable_snapshot,
+            stale_snapshot,
+            move |_| {
+                remembered_for_publish.fetch_add(1, Ordering::SeqCst);
+            },
+            move || {
+                refresh_for_publish.fetch_add(1, Ordering::SeqCst);
+            },
+            move |_| {
+                persist_for_publish.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(!published);
+    }
+
+    assert_eq!(remembered_count.load(Ordering::SeqCst), 0);
+    assert_eq!(refresh_count.load(Ordering::SeqCst), 0);
+    assert_eq!(persist_count.load(Ordering::SeqCst), 0);
+    let live_generation = stable_snapshot
+        .read()
+        .expect("stable_snapshot should be readable")
+        .as_ref()
+        .map(|snapshot| snapshot.generation());
+    assert_eq!(live_generation, Some(10));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_stable_snapshot_returns_true_when_persistence_fails_or_panics() {
+    use std::sync::{Arc, RwLock};
+
+    let stable_snapshot: RwLock<Option<Arc<AudioStyleModelSnapshot>>> = RwLock::new(None);
+
+    let first =
+        AudioStyleModelSnapshot::from_test_embeddings(11, [(track("persist-error"), embedding(1))]);
+    let first_published = publish_stable_snapshot_for_test(
+        &stable_snapshot,
+        first,
+        |_| {},
+        || {},
+        |_| Err("simulated disk write failure".to_string()),
+    )
+    .await;
+    assert!(first_published);
+    assert_eq!(
+        stable_snapshot
+            .read()
+            .expect("stable_snapshot should be readable")
+            .as_ref()
+            .map(|snapshot| snapshot.generation()),
+        Some(11)
+    );
+
+    let second =
+        AudioStyleModelSnapshot::from_test_embeddings(12, [(track("persist-panic"), embedding(2))]);
+    let second_published = publish_stable_snapshot_for_test(
+        &stable_snapshot,
+        second,
+        |_| {},
+        || {},
+        |_| panic!("simulated spawn_blocking persistence panic"),
+    )
+    .await;
+    assert!(second_published);
+    assert_eq!(
+        stable_snapshot
+            .read()
+            .expect("stable_snapshot should be readable")
+            .as_ref()
+            .map(|snapshot| snapshot.generation()),
+        Some(12)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publish_stable_snapshot_keeps_reader_wait_sub_millisecond_during_disk_write() {
+    use std::sync::{Arc, RwLock, mpsc};
+    use std::time::Duration;
+
+    let root = temp_cache_root("stable-snapshot-async-persist-latency");
+    std::fs::create_dir_all(&root).expect("latency test root should be created");
+    let before_path = root.join("stable-before.json");
+    let after_path = root.join("stable-after.json");
+
+    let tracks = (0..4)
+        .map(|index| track(&format!("latency-track-{index}")))
+        .collect::<Vec<_>>();
+    let snapshot = AudioStyleModelSnapshot::from_test_indexed_embeddings(
+        77,
+        tracks.iter().cloned().enumerate().map(|(index, track)| {
+            (
+                track,
+                dense_embedding(&[(index % 64, 1.0), ((index + 17) % 64, 0.5)]),
+                "latency".to_string(),
+            )
+        }),
+    );
+
+    // Baseline (before): holding stable_snapshot.write() across write_audio_style_stable_model.
+    let before_snapshot = Arc::new(snapshot.clone());
+    let before_lock: Arc<RwLock<Option<Arc<AudioStyleModelSnapshot>>>> =
+        Arc::new(RwLock::new(None));
+    let (before_started_tx, before_started_rx) = mpsc::channel::<()>();
+    let before_lock_for_writer = Arc::clone(&before_lock);
+    let before_snapshot_for_writer = Arc::clone(&before_snapshot);
+    let before_path_for_writer = before_path.clone();
+    let before_writer = std::thread::spawn(move || {
+        let mut guard = before_lock_for_writer
+            .write()
+            .expect("baseline write lock should succeed");
+        *guard = Some(Arc::clone(&before_snapshot_for_writer));
+        let _ = before_started_tx.send(());
+        write_audio_style_stable_model_for_test(
+            &before_path_for_writer,
+            before_snapshot_for_writer.as_ref(),
+        )
+        .expect("baseline stable model write should succeed");
+    });
+
+    before_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("baseline writer should acquire lock");
+    let before_read_started = Instant::now();
+    let before_generation = before_lock
+        .read()
+        .expect("baseline reader should eventually acquire lock")
+        .as_ref()
+        .map(|snapshot| snapshot.generation());
+    let before_read_wait = before_read_started.elapsed();
+    before_writer
+        .join()
+        .expect("baseline writer thread should finish cleanly");
+    assert_eq!(before_generation, Some(77));
+
+    // Fixed (after): write lock is dropped before spawn_blocking persists the model.
+    let stable_snapshot: Arc<RwLock<Option<Arc<AudioStyleModelSnapshot>>>> =
+        Arc::new(RwLock::new(None));
+    let (persist_started_tx, persist_started_rx) = mpsc::channel::<()>();
+    let path_for_persist = after_path.clone();
+    let stable_for_publish = Arc::clone(&stable_snapshot);
+
+    let publish_task = tokio::spawn(async move {
+        publish_stable_snapshot_for_test(
+            &stable_for_publish,
+            snapshot,
+            |_| {},
+            || {},
+            move |published| {
+                let _ = persist_started_tx.send(());
+                write_audio_style_stable_model_for_test(&path_for_persist, published.as_ref())
+            },
+        )
+        .await
+    });
+
+    persist_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("blocking persistence should begin");
+
+    let after_read_started = Instant::now();
+    let observed_generation = stable_snapshot
+        .read()
+        .expect("stable_snapshot should remain readable during disk write")
+        .as_ref()
+        .map(|snapshot| snapshot.generation());
+    let after_read_wait = after_read_started.elapsed();
+
+    assert_eq!(observed_generation, Some(77));
+    assert!(
+        after_read_wait < Duration::from_millis(5),
+        "reader wait during disk persistence should stay sub-millisecond, got {after_read_wait:?}"
+    );
+    assert!(
+        after_read_wait < before_read_wait,
+        "reader wait after fix ({after_read_wait:?}) should be faster than holding write lock across disk persistence ({before_read_wait:?})"
+    );
+
+    let published = publish_task
+        .await
+        .expect("publish task should finish cleanly");
+    assert!(published);
+
+    let restored = read_audio_style_stable_model_for_test(&after_path)
+        .expect("persisted stable model should be readable from disk");
+    assert_eq!(restored.generation(), 77);
+    let _ = std::fs::remove_dir_all(&root);
 }

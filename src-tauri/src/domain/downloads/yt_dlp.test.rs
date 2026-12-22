@@ -1,6 +1,7 @@
 use super::model::CollectionSourceKind;
 use super::yt_dlp::{
-    RootProbe, build_leaf_audio_download_args, build_leaf_metadata_probe_args,
+    CliYtDlpClient, RootProbe, YtDlpClient, build_leaf_audio_download_args,
+    build_leaf_audio_output_template, build_leaf_metadata_probe_args,
     build_root_playlist_probe_args, build_root_playlist_shell_probe_args, classify_root_preference,
     looks_like_direct_leaf_url, parse_leaf_probe, parse_progress_line, parse_root_probe,
     parse_root_shell_probe, resolve_downloaded_file,
@@ -411,5 +412,213 @@ fn resolve_downloaded_file_rejects_partial_download_fragments() {
     );
 
     assert_eq!(resolved, None);
+    std::fs::remove_dir_all(&target_dir).expect("temp target dir should be removed");
+}
+
+#[test]
+fn yt_dlp_arg_builders_place_option_delimiter_immediately_before_url() {
+    let inert_flag_url = "--version";
+
+    let leaf_probe = build_leaf_metadata_probe_args(inert_flag_url);
+    let leaf_delim = leaf_probe
+        .iter()
+        .position(|arg| arg == "--")
+        .expect("leaf metadata probe args should include --");
+    assert_eq!(
+        leaf_probe.get(leaf_delim + 1).map(String::as_str),
+        Some(inert_flag_url)
+    );
+    assert_eq!(leaf_probe.last().map(String::as_str), Some(inert_flag_url));
+
+    let root_probe = build_root_playlist_probe_args(inert_flag_url);
+    let root_delim = root_probe
+        .iter()
+        .position(|arg| arg == "--")
+        .expect("root playlist probe args should include --");
+    let root_flat = root_probe
+        .iter()
+        .position(|arg| arg == "--flat-playlist")
+        .expect("root playlist probe args should include --flat-playlist");
+    assert!(
+        root_flat < root_delim,
+        "--flat-playlist must appear before --"
+    );
+    assert_eq!(
+        root_probe.get(root_delim + 1).map(String::as_str),
+        Some(inert_flag_url)
+    );
+    assert_eq!(root_probe.last().map(String::as_str), Some(inert_flag_url));
+
+    let shell_probe = build_root_playlist_shell_probe_args(inert_flag_url);
+    let shell_delim = shell_probe
+        .iter()
+        .position(|arg| arg == "--")
+        .expect("root playlist shell probe args should include --");
+    let shell_flat = shell_probe
+        .iter()
+        .position(|arg| arg == "--flat-playlist")
+        .expect("root playlist shell probe args should include --flat-playlist");
+    assert!(
+        shell_flat < shell_delim,
+        "--flat-playlist must appear before --"
+    );
+    assert_eq!(
+        shell_probe.get(shell_delim + 1).map(String::as_str),
+        Some(inert_flag_url)
+    );
+    assert_eq!(shell_probe.last().map(String::as_str), Some(inert_flag_url));
+
+    let download_args = build_leaf_audio_download_args(
+        std::path::Path::new("C:/tools/ffmpeg"),
+        "C:/music/track%%(id)s.%(ext)s",
+        Some(std::path::Path::new("C:/cookies.txt")),
+        inert_flag_url,
+    );
+    let download_delim = download_args
+        .iter()
+        .position(|arg| arg == "--")
+        .expect("leaf audio download args should include --");
+    assert_eq!(
+        download_args.get(download_delim + 1).map(String::as_str),
+        Some(inert_flag_url)
+    );
+    assert_eq!(
+        download_args.last().map(String::as_str),
+        Some(inert_flag_url)
+    );
+}
+
+#[test]
+fn parse_root_probe_rejects_untrusted_non_http_and_flag_leaf_urls() {
+    let value = json!({
+        "_type": "playlist",
+        "title": "Untrusted Playlist",
+        "webpage_url": "https://example.com/playlist",
+        "entries": [
+            {
+                "_type": "url",
+                "webpage_url": "--version",
+                "title": "Flag webpage_url"
+            },
+            {
+                "_type": "url",
+                "original_url": "file:///etc/passwd",
+                "title": "File original_url"
+            },
+            {
+                "_type": "url",
+                "url": "--exec=echo pwned",
+                "title": "Flag fallback url"
+            },
+            {
+                "_type": "url",
+                "url": "https://example.com/watch?v=safe1",
+                "title": "Valid Entry"
+            }
+        ]
+    });
+
+    let parsed = parse_root_probe(value, "https://example.com/playlist")
+        .expect("playlist probe should skip invalid leaf entries");
+    let RootProbe::List(playlist) = parsed else {
+        panic!("expected playlist root probe");
+    };
+
+    assert_eq!(playlist.entries.len(), 1);
+    assert_eq!(playlist.entries[0].url, "https://example.com/watch?v=safe1");
+}
+
+#[test]
+fn parse_root_probe_rejects_flag_like_url_entries_even_on_youtube_roots() {
+    let value = json!({
+        "_type": "playlist",
+        "title": "YouTube Playlist",
+        "webpage_url": "https://www.youtube.com/playlist?list=PL123",
+        "entries": [
+            {
+                "_type": "url",
+                "url": "--exec=whoami",
+                "title": "Flag Injection"
+            },
+            {
+                "_type": "url",
+                "url": "--version",
+                "title": "Version Flag"
+            },
+            {
+                "_type": "url",
+                "url": "abc12345678",
+                "title": "Real Video"
+            }
+        ]
+    });
+
+    let parsed = parse_root_probe(value, "https://www.youtube.com/playlist?list=PL123")
+        .expect("youtube playlist probe should parse");
+    let RootProbe::List(playlist) = parsed else {
+        panic!("expected playlist root probe");
+    };
+
+    assert_eq!(playlist.entries.len(), 1);
+    assert_eq!(
+        playlist.entries[0].url,
+        "https://www.youtube.com/watch?v=abc12345678"
+    );
+}
+
+#[test]
+fn cli_yt_dlp_client_rejects_invalid_urls_before_spawning_process() {
+    let client = CliYtDlpClient::new(
+        std::path::PathBuf::from("/nonexistent/yt-dlp"),
+        std::path::PathBuf::from("/nonexistent/ffmpeg"),
+    );
+    let target_dir = std::env::temp_dir().join("slisic-invalid-url-should-not-create");
+
+    for invalid_url in [
+        "--version",
+        "file:///etc/passwd",
+        "https://example.com/video --exec=whoami",
+        "https://example.com/video\n--version",
+    ] {
+        assert!(client.probe_root_shell(invalid_url).is_err());
+        assert!(client.probe_root(invalid_url).is_err());
+        assert!(client.probe_leaf(invalid_url).is_err());
+        assert!(
+            client
+                .download_leaf_audio(invalid_url, &target_dir, "track", None, &mut |_| {})
+                .is_err()
+        );
+    }
+
+    assert!(
+        !target_dir.exists(),
+        "invalid download URL must fail before creating target_dir"
+    );
+}
+
+#[test]
+fn build_leaf_audio_output_template_escapes_percent_while_resolve_matches_literal_stem() {
+    let target_dir = std::env::temp_dir().join(format!(
+        "slisic-yt-dlp-percent-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time should be after unix epoch")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&target_dir).expect("temp target dir should be created");
+
+    let file_stem = "track%(id)s";
+    let template = build_leaf_audio_output_template(&target_dir, file_stem);
+    assert!(
+        template.ends_with("track%%(id)s.%(ext)s"),
+        "expected escaped percent template, got: {template}"
+    );
+
+    let literal_file = target_dir.join("track%(id)s.m4a");
+    std::fs::write(&literal_file, b"audio").expect("literal percent file should be written");
+    let resolved = resolve_downloaded_file(&target_dir, file_stem, None)
+        .expect("resolver should match literal file stem without double percent signs");
+    assert_eq!(resolved, literal_file);
+
     std::fs::remove_dir_all(&target_dir).expect("temp target dir should be removed");
 }

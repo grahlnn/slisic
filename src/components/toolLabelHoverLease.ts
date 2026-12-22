@@ -6,7 +6,7 @@ export type ToolLabelPointerPosition = {
 export type ToolLabelHoverLease =
   | {
       kind: "open";
-      source: "target" | "overlay" | "geometry";
+      source: "target" | "overlay" | "geometry" | "focus";
     }
   | {
       kind: "closed";
@@ -76,6 +76,7 @@ function isPointInsideRect(point: ToolLabelPointerPosition, rect: DOMRect | DOMR
 export function resolveToolLabelHoverLeaseFromPointerProbe(args: {
   interactionDisabled: boolean;
   hasTool: boolean;
+  hasFocus?: boolean;
   pointerPosition: ToolLabelPointerPosition | null;
   hoverTarget: ToolLabelHoverProbeElement | null;
   overlay: ToolLabelHoverProbeElement | null;
@@ -91,6 +92,13 @@ export function resolveToolLabelHoverLeaseFromPointerProbe(args: {
     return {
       kind: "closed",
       reason: "missing-tool",
+    };
+  }
+
+  if (args.hasFocus) {
+    return {
+      kind: "open",
+      source: "focus",
     };
   }
 

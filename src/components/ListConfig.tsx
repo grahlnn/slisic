@@ -376,14 +376,14 @@ function FnButton({
       type="button"
       disabled={disabled}
       className={cn(
-        "group relative isolate inline-flex h-7 w-fit items-center justify-center",
-        "cursor-pointer select-none text-xs leading-none outline-none transition duration-300 ease-in-out",
+        "group relative isolate -mx-2.5 inline-flex h-7 w-fit items-center justify-center rounded-[25px] px-2.5",
+        "cursor-pointer select-none text-xs leading-none transition duration-300 ease-in-out focus-visible:z-10",
         "text-[#525252] dark:text-[#e5e5e5] hover:text-[#262626] hover:dark:text-[#d4d4d4]",
         "disabled:pointer-events-none disabled:opacity-50",
       )}
       onClick={onClick}
     >
-      <GlassSurface variant="button" className="inset-y-0 -left-2.5 -right-2.5 z-0" />
+      <GlassSurface variant="button" className="inset-0 z-0" />
       <span className="relative z-10">{text}</span>
     </button>
   );

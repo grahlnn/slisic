@@ -100,6 +100,13 @@ impl_string_surreal_enum!(DownloadLeafStatus {
 });
 
 impl DownloadTaskStatus {
+    pub const ACTIVE: [Self; 4] = [
+        Self::Queued,
+        Self::Resolving,
+        Self::Downloading,
+        Self::Persisting,
+    ];
+
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -112,14 +119,19 @@ impl DownloadTaskStatus {
     }
 
     pub fn is_active(self) -> bool {
-        matches!(
-            self,
-            Self::Queued | Self::Resolving | Self::Downloading | Self::Persisting
-        )
+        Self::ACTIVE.contains(&self)
     }
 }
 
 impl DownloadLeafStatus {
+    pub const ACTIVE: [Self; 5] = [
+        Self::Queued,
+        Self::Probing,
+        Self::Downloading,
+        Self::Persisting,
+        Self::MeasuringLoudness,
+    ];
+
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -128,14 +140,7 @@ impl DownloadLeafStatus {
     }
 
     pub fn is_active(self) -> bool {
-        matches!(
-            self,
-            Self::Queued
-                | Self::Probing
-                | Self::Downloading
-                | Self::Persisting
-                | Self::MeasuringLoudness
-        )
+        Self::ACTIVE.contains(&self)
     }
 }
 

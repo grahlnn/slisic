@@ -46,7 +46,6 @@ use std::io::{BufReader, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-#[cfg(not(test))]
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -2050,7 +2049,7 @@ impl AudioStyleRecommendationRuntime {
             final_snapshot.generation(),
             build_started.elapsed().as_millis()
         );
-        if self.publish_stable_snapshot(final_snapshot) {
+        if self.publish_stable_snapshot(final_snapshot).await {
             self.acknowledge_pending_training_inputs_after_success(reason, &covered_inputs);
             self.clear_training_invalidations_after_success(reason);
         }
@@ -2330,47 +2329,20 @@ impl AudioStyleRecommendationRuntime {
             .and_then(|snapshot| snapshot.clone())
     }
 
-    fn publish_stable_snapshot(&self, snapshot: AudioStyleModelSnapshot) -> bool {
-        let snapshot = Arc::new(snapshot);
-        let generation = snapshot.generation();
-        match self.stable_snapshot.write() {
-            Ok(mut stable) => {
-                let stable_existed = stable.is_some();
-                if !should_replace_stable_snapshot(stable.as_deref(), snapshot.as_ref()) {
-                    return false;
-                }
-                *stable = Some(Arc::clone(&snapshot));
-                let reason = StableSnapshotPublicationReason::TrainingComplete;
-                log::info!(
-                    target: AUDIO_STYLE_LOG_TARGET,
-                    "audio_style_snapshot_published stage=stable reason={} generation={generation}",
-                    reason.as_str()
-                );
-                if stable_snapshot_publication_requests_first_slot_refresh(reason, stable_existed) {
-                    playable_index::request_audio_style_model_available_refresh();
-                }
-                if let Ok(stable_model_path) = audio_style_stable_model_path(&self.app)
-                    && let Err(error) =
-                        write_audio_style_stable_model(&stable_model_path, snapshot.as_ref())
-                {
-                    log::warn!(
-                        target: AUDIO_STYLE_LOG_TARGET,
-                        "audio_style_stable_model_write_failed generation={generation} error=\"{}\"",
-                        escape_log_value(&error)
-                    );
-                }
-            }
-            Err(_) => {
-                log::error!(
-                    target: AUDIO_STYLE_LOG_TARGET,
-                    "audio_style_snapshot_publish_failed stage=stable reason=training_complete generation={generation} error=\"lock_poisoned\""
-                );
-                return false;
-            }
-        }
-
-        self.remember_completed_snapshot(snapshot);
-        true
+    async fn publish_stable_snapshot(&self, snapshot: AudioStyleModelSnapshot) -> bool {
+        let stable_model_path = audio_style_stable_model_path(&self.app).ok();
+        publish_stable_snapshot_with_persister(
+            &self.stable_snapshot,
+            snapshot,
+            StableSnapshotPublicationReason::TrainingComplete,
+            |published| self.remember_completed_snapshot(published),
+            playable_index::request_audio_style_model_available_refresh,
+            move |published| match stable_model_path {
+                Some(path) => write_audio_style_stable_model(&path, published.as_ref()),
+                None => Ok(()),
+            },
+        )
+        .await
     }
 
     fn clear_stable_snapshot_for_empty_inputs(&self, reason: &'static str) {
@@ -2979,34 +2951,29 @@ impl AudioStyleRecommendationRuntime {
     ) -> Arc<AudioStyleModelSnapshot> {
         let snapshot = Arc::new(snapshot);
         let generation = snapshot.generation();
-        match self.stable_snapshot.write() {
-            Ok(mut stable) => {
-                let stable_existed = stable.is_some();
-                if !should_replace_stable_snapshot(stable.as_deref(), snapshot.as_ref()) {
-                    return snapshot;
-                }
-                *stable = Some(Arc::clone(&snapshot));
-                log::info!(
-                    target: AUDIO_STYLE_LOG_TARGET,
-                    "audio_style_snapshot_published stage=stable reason=startup_stable_model generation={generation}"
-                );
-                if stable_snapshot_publication_requests_first_slot_refresh(
-                    StableSnapshotPublicationReason::StartupStableModel,
-                    stable_existed,
-                ) {
-                    playable_index::request_audio_style_model_available_refresh();
-                }
-            }
-            Err(_) => {
+        let reason = StableSnapshotPublicationReason::StartupStableModel;
+        let stable_existed = match swap_stable_snapshot(&self.stable_snapshot, &snapshot) {
+            StableSnapshotSwapOutcome::Replaced { stable_existed } => stable_existed,
+            StableSnapshotSwapOutcome::SkippedStale => return snapshot,
+            StableSnapshotSwapOutcome::LockPoisoned => {
                 log::error!(
                     target: AUDIO_STYLE_LOG_TARGET,
-                    "audio_style_snapshot_publish_failed stage=stable reason=startup_stable_model generation={generation} error=\"lock_poisoned\""
+                    "audio_style_snapshot_publish_failed stage=stable reason={} generation={generation} error=\"lock_poisoned\"",
+                    reason.as_str()
                 );
                 return snapshot;
             }
-        }
+        };
 
+        log::info!(
+            target: AUDIO_STYLE_LOG_TARGET,
+            "audio_style_snapshot_published stage=stable reason={} generation={generation}",
+            reason.as_str()
+        );
         self.remember_completed_snapshot(Arc::clone(&snapshot));
+        if stable_snapshot_publication_requests_first_slot_refresh(reason, stable_existed) {
+            playable_index::request_audio_style_model_available_refresh();
+        }
         snapshot
     }
 
@@ -7996,13 +7963,121 @@ pub(crate) enum StableSnapshotPublicationReason {
 }
 
 impl StableSnapshotPublicationReason {
-    #[cfg(not(test))]
     fn as_str(self) -> &'static str {
         match self {
             Self::TrainingComplete => "training_complete",
             Self::StartupStableModel => "startup_stable_model",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StableSnapshotSwapOutcome {
+    Replaced { stable_existed: bool },
+    SkippedStale,
+    LockPoisoned,
+}
+
+fn swap_stable_snapshot(
+    stable_snapshot: &RwLock<Option<Arc<AudioStyleModelSnapshot>>>,
+    snapshot: &Arc<AudioStyleModelSnapshot>,
+) -> StableSnapshotSwapOutcome {
+    match stable_snapshot.write() {
+        Ok(mut stable) => {
+            let stable_existed = stable.is_some();
+            if !should_replace_stable_snapshot(stable.as_deref(), snapshot.as_ref()) {
+                return StableSnapshotSwapOutcome::SkippedStale;
+            }
+            *stable = Some(Arc::clone(snapshot));
+            StableSnapshotSwapOutcome::Replaced { stable_existed }
+        }
+        Err(_) => StableSnapshotSwapOutcome::LockPoisoned,
+    }
+}
+
+async fn publish_stable_snapshot_with_persister<F, R, P>(
+    stable_snapshot: &RwLock<Option<Arc<AudioStyleModelSnapshot>>>,
+    snapshot: AudioStyleModelSnapshot,
+    reason: StableSnapshotPublicationReason,
+    remember_completed: F,
+    request_refresh: R,
+    persist_snapshot: P,
+) -> bool
+where
+    F: FnOnce(Arc<AudioStyleModelSnapshot>),
+    R: FnOnce(),
+    P: FnOnce(Arc<AudioStyleModelSnapshot>) -> Result<(), String> + Send + 'static,
+{
+    let snapshot = Arc::new(snapshot);
+    let generation = snapshot.generation();
+    let stable_existed = match swap_stable_snapshot(stable_snapshot, &snapshot) {
+        StableSnapshotSwapOutcome::Replaced { stable_existed } => stable_existed,
+        StableSnapshotSwapOutcome::SkippedStale => return false,
+        StableSnapshotSwapOutcome::LockPoisoned => {
+            log::error!(
+                target: AUDIO_STYLE_LOG_TARGET,
+                "audio_style_snapshot_publish_failed stage=stable reason={} generation={generation} error=\"lock_poisoned\"",
+                reason.as_str()
+            );
+            return false;
+        }
+    };
+
+    log::info!(
+        target: AUDIO_STYLE_LOG_TARGET,
+        "audio_style_snapshot_published stage=stable reason={} generation={generation}",
+        reason.as_str()
+    );
+    remember_completed(Arc::clone(&snapshot));
+    if stable_snapshot_publication_requests_first_slot_refresh(reason, stable_existed) {
+        request_refresh();
+    }
+
+    let snapshot_for_persist = Arc::clone(&snapshot);
+    match tauri::async_runtime::spawn_blocking(move || persist_snapshot(snapshot_for_persist)).await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            log::warn!(
+                target: AUDIO_STYLE_LOG_TARGET,
+                "audio_style_stable_model_write_failed generation={generation} error=\"{}\"",
+                escape_log_value(&error)
+            );
+        }
+        Err(error) => {
+            log::warn!(
+                target: AUDIO_STYLE_LOG_TARGET,
+                "audio_style_stable_model_write_failed generation={generation} error=\"{}\"",
+                escape_log_value(&error.to_string())
+            );
+        }
+    }
+
+    true
+}
+
+#[cfg(test)]
+pub(crate) async fn publish_stable_snapshot_for_test<F, R, P>(
+    stable_snapshot: &RwLock<Option<Arc<AudioStyleModelSnapshot>>>,
+    snapshot: AudioStyleModelSnapshot,
+    remember_completed: F,
+    request_refresh: R,
+    persist_snapshot: P,
+) -> bool
+where
+    F: FnOnce(Arc<AudioStyleModelSnapshot>),
+    R: FnOnce(),
+    P: FnOnce(Arc<AudioStyleModelSnapshot>) -> Result<(), String> + Send + 'static,
+{
+    publish_stable_snapshot_with_persister(
+        stable_snapshot,
+        snapshot,
+        StableSnapshotPublicationReason::TrainingComplete,
+        remember_completed,
+        request_refresh,
+        persist_snapshot,
+    )
+    .await
 }
 
 pub(crate) fn stable_snapshot_publication_requests_first_slot_refresh(

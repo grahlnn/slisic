@@ -1,18 +1,24 @@
 use super::{
     AudioTailTrimCandidate, AudioTailTrimFocusMusic, AudioTailTrimRequest, AudioTailTrimScopeKind,
-    TailEvidenceFrame, TailEvidenceSignature, audio_style_training_input_from_trimmed_music,
+    IncrementalAudioTailTrimState, PairTailMatch, TAIL_CLUSTER_MIN_DEGREE_FRACTION,
+    TAIL_SIMILARITY_THRESHOLD, TailEvidenceFrame, TailEvidenceSignature,
+    audio_style_training_input_from_trimmed_music, audio_tail_trim_key,
     audio_tail_trim_queue_insert_index_for_test,
     audio_tail_trim_source_completes_foreground_playable_gate_for_test,
     audio_tail_trim_source_requires_active_rerun_for_test, build_audio_tail_trim_focus_plan,
-    build_audio_tail_trim_plan, completed_audio_tail_trim_opens_foreground_playable_gate_for_test,
-    detect_common_tail_evidence, merge_audio_tail_trim_request,
-    prioritize_audio_tail_trim_focus_candidate, read_audio_tail_trim_pending_task_file_for_test,
+    build_audio_tail_trim_plan, build_pair_tail_matches, build_tail_attachments,
+    clear_applied_absorbed_focus, completed_audio_tail_trim_opens_foreground_playable_gate_for_test,
+    detect_common_tail_evidence, filter_unapplied_audio_tail_trim_plan,
+    merge_audio_tail_trim_request, prioritize_audio_tail_trim_focus_candidate,
+    read_audio_tail_trim_pending_task_file_for_test,
     remove_audio_tail_trim_pending_task_from_file_for_test, resolve_audio_tail_trim_evidence,
-    select_audio_tail_trim_scope, take_next_audio_tail_trim_candidate,
+    select_audio_tail_trim_scope, select_dominant_tail_cluster,
+    should_evaluate_audio_tail_trim_focus, take_next_audio_tail_trim_candidate,
     upsert_audio_tail_trim_pending_task_file_for_test,
 };
 use crate::domain::downloads::model::CollectionSourceKind;
 use crate::domain::playlists::model::{Collection, CollectionGroupOwner, Group, Music};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -712,4 +718,434 @@ fn trim_plan_moves_edge_quiet_window_before_tail_reentry() {
         .find(|trim| trim.url == "https://example.com/focused")
         .expect("focused member should be trimmed");
     assert_eq!(focused.next_end_ms, 55_500);
+}
+
+fn synthetic_benchmark_collection(
+    track_count: usize,
+    frames_per_track: usize,
+) -> (
+    Vec<AudioTailTrimCandidate>,
+    Vec<TailEvidenceSignature>,
+    AudioTailTrimFocusMusic,
+) {
+    const BANDS: usize = 24;
+    const SHARED_TAIL_FRAMES: usize = 65;
+
+    let mut base_tail = Vec::with_capacity(SHARED_TAIL_FRAMES);
+    for frame_idx in 0..SHARED_TAIL_FRAMES {
+        let mut raw = vec![0.0_f32; BANDS];
+        for (band_idx, slot) in raw.iter_mut().enumerate() {
+            let phase = (frame_idx * 7 + band_idx * 13) as f32 * 0.17;
+            *slot = phase.sin() + 0.5 * (phase * 0.31).cos();
+        }
+        base_tail.push(normalized(&raw));
+    }
+
+    let mut candidates = Vec::with_capacity(track_count);
+    let mut signatures = Vec::with_capacity(track_count);
+    for track_idx in 0..track_count {
+        let name = format!("track-{track_idx:03}");
+        candidates.push(candidate(&name, 180_000));
+
+        let shares_tail = track_idx % 5 != 4;
+        let mut frames = Vec::with_capacity(frames_per_track);
+        for rev_idx in 0..frames_per_track {
+            let end_ms = 180_000 - rev_idx as u32 * 500;
+            let bands = if shares_tail && rev_idx < SHARED_TAIL_FRAMES {
+                let mut v = base_tail[rev_idx].clone();
+                let jitter = ((track_idx % 7) as f32 - 3.0) * 0.01;
+                v[rev_idx % BANDS] += jitter;
+                normalized(&v)
+            } else {
+                let mut raw = vec![0.0_f32; BANDS];
+                for (band_idx, slot) in raw.iter_mut().enumerate() {
+                    let seed = ((track_idx + 1) * 97 + (rev_idx + 1) * 31 + band_idx * 17) as f32;
+                    *slot = (seed * 0.13).sin() + (seed * 0.29).cos();
+                }
+                normalized(&raw)
+            };
+            frames.push(frame(end_ms, bands));
+        }
+
+        signatures.push(TailEvidenceSignature {
+            frames,
+            search_start_ms: 105_000,
+            effective_end_ms: 180_000,
+            window_ms: 1_000,
+            hop_ms: 500,
+        });
+    }
+
+    let focus = AudioTailTrimFocusMusic {
+        url: candidates[0].url.clone(),
+        path: candidates[0].path.clone(),
+        start_ms: candidates[0].start_ms,
+        end_ms: candidates[0].end_ms,
+    };
+
+    (candidates, signatures, focus)
+}
+
+#[test]
+fn benchmark_simulated_focus_scan() {
+    for &track_count in &[100_usize, 300_usize] {
+        let (candidates, signatures, focus) = synthetic_benchmark_collection(track_count, 150);
+        let start = std::time::Instant::now();
+        let mut state = IncrementalAudioTailTrimState::new();
+        let mut applied_trim_keys = HashSet::new();
+        let mut absorbed_focus = Some(focus.clone());
+        let mut focus_hits = 0_usize;
+
+        for (cand, sig) in candidates.into_iter().zip(signatures.into_iter()) {
+            state.push_candidate(cand, sig);
+            let active_focus = absorbed_focus.clone().or_else(|| Some(focus.clone()));
+            if let Some((_resolved, focus_plan)) =
+                state.evaluate_focus_plan(active_focus.as_ref(), &applied_trim_keys)
+            {
+                let focus_plan =
+                    filter_unapplied_audio_tail_trim_plan(focus_plan, &applied_trim_keys);
+                if !focus_plan.is_empty() {
+                    focus_hits += 1;
+                    applied_trim_keys.extend(focus_plan.iter().map(audio_tail_trim_key));
+                    clear_applied_absorbed_focus(&mut absorbed_focus, &applied_trim_keys);
+                }
+            }
+        }
+        let final_evidence = state.resolve_final_evidence();
+        let elapsed = start.elapsed();
+
+        assert!(final_evidence.is_some());
+        assert_eq!(focus_hits, 1);
+        assert_eq!(state.focus_clustering_calls, 1);
+        assert!(
+            state.suffix_match_calls <= track_count * (track_count - 1) / 2,
+            "suffix_match_calls={} exceeded N*(N-1)/2={}",
+            state.suffix_match_calls,
+            track_count * (track_count - 1) / 2
+        );
+        println!(
+            "POSTFIX N={track_count} frames=150 elapsed_ms={:.2} suffix_match_calls={} focus_clustering_calls={} focus_hits={focus_hits}",
+            elapsed.as_secs_f64() * 1000.0,
+            state.suffix_match_calls,
+            state.focus_clustering_calls
+        );
+    }
+}
+
+#[test]
+fn incremental_matching_matches_batch_detection_across_synthetic_collections() {
+    fn next_u64(seed: &mut u64) -> u64 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *seed
+    }
+
+    let mut seed = 0x51a5_1c00_u64;
+    for case in 0..8 {
+        let track_count = 6 + (case % 5) * 4;
+        let has_common_tail = case % 3 != 2;
+        let has_secondary_cluster = case % 2 == 0;
+        let mut candidates = Vec::with_capacity(track_count);
+        let mut signatures = Vec::with_capacity(track_count);
+        let primary_tail = repeated_tail(1, 50 + (case % 3) * 8);
+        let shorter_tail = repeated_tail(1, 46 + (case % 3) * 8);
+        let secondary_tail = repeated_tail(2, 65);
+
+        for i in 0..track_count {
+            candidates.push(candidate(&format!("case-{case}-track-{i}"), 120_000));
+            let r = (next_u64(&mut seed) % 100) as usize;
+            let prefix = vec![
+                (next_u64(&mut seed) % 6) as usize,
+                (next_u64(&mut seed) % 6) as usize,
+                (next_u64(&mut seed) % 6) as usize,
+            ];
+            let sig = if !has_common_tail {
+                let unique = repeated_tail((i % 5) + 1, 20 + (r % 15));
+                signature(&prefix, &unique)
+            } else if i < (track_count * 2) / 3 {
+                signature(&prefix, &primary_tail)
+            } else if i == (track_count * 2) / 3 {
+                signature(&prefix, &shorter_tail)
+            } else if has_secondary_cluster && r < 50 {
+                signature(&prefix, &secondary_tail)
+            } else {
+                let noise = (0..40)
+                    .map(|_| (next_u64(&mut seed) % 6) as usize)
+                    .collect::<Vec<_>>();
+                signature(&prefix, &noise)
+            };
+            signatures.push(sig);
+        }
+
+        let mut state = IncrementalAudioTailTrimState::new();
+        for (cand, sig) in candidates.iter().cloned().zip(signatures.iter().cloned()) {
+            state.push_candidate(cand, sig);
+        }
+
+        assert_eq!(
+            state.suffix_match_calls,
+            track_count * (track_count - 1) / 2
+        );
+
+        let mut incremental_pairs = state.pair_matches.clone();
+        incremental_pairs.sort_by_key(|p| (p.left_index, p.right_index));
+        let mut batch_pairs = build_pair_tail_matches(&signatures, TAIL_SIMILARITY_THRESHOLD);
+        batch_pairs.sort_by_key(|p| (p.left_index, p.right_index));
+        assert_eq!(
+            incremental_pairs, batch_pairs,
+            "pair matches diverged on case {case}"
+        );
+
+        let incremental_evidence = state.resolve_final_evidence();
+        let batch_evidence = resolve_audio_tail_trim_evidence(&signatures);
+        assert_eq!(
+            incremental_evidence, batch_evidence,
+            "resolved evidence diverged on case {case}"
+        );
+    }
+}
+
+#[test]
+fn indexed_clustering_matches_reference_dense_core_and_attachments() {
+    // Construct a graph with:
+    // - Nodes 0..6 forming a dense core (6-clique minus 1 edge) at 30_000ms
+    // - Nodes 6, 7 connected sparsely to the core (triggering multi-round synchronous pruning)
+    // - Node 8 connected to 5 of the 6 core members at 25_000ms (should attach at 25_000ms)
+    // - Nodes 9..12 forming a smaller disconnected component
+    let candidate_count = 12;
+    let mut pair_matches = Vec::new();
+    let mut push_pair = |left: usize, right: usize, duration_ms: u32| {
+        pair_matches.push(PairTailMatch {
+            left_index: left.min(right),
+            right_index: left.max(right),
+            duration_ms,
+            matched_frames: 60,
+            visited_frames: 60,
+            median_similarity: 0.95,
+        });
+    };
+
+    for i in 0..6 {
+        for j in (i + 1)..6 {
+            if !(i == 0 && j == 1) {
+                push_pair(i, j, 30_000);
+            }
+        }
+    }
+    // Sparse bridge nodes that should peel off in synchronous rounds:
+    // Node 6 has edges to 0, 1, 7 (deg 3); Node 7 has edges to 2, 6 (deg 2).
+    // With 8 nodes, min_degree = max(2, ceil(7 * 0.5)) = 4 -> both 6 and 7 peel off.
+    push_pair(6, 0, 30_000);
+    push_pair(6, 1, 30_000);
+    push_pair(6, 7, 30_000);
+    push_pair(7, 2, 30_000);
+
+    // Non-member node 8 linked to 5 of 6 core nodes at 25_000ms (attaches at 25_000ms)
+    for core_node in 0..5 {
+        push_pair(core_node, 8, 25_000);
+    }
+
+    // Separate small component 9, 10, 11 at 30_000ms (below base min size 5)
+    push_pair(9, 10, 30_000);
+    push_pair(10, 11, 30_000);
+    push_pair(9, 11, 30_000);
+
+    let dominant = select_dominant_tail_cluster(&pair_matches, candidate_count)
+        .expect("dominant core should be selected");
+    assert_eq!(dominant.duration_ms, 30_000);
+    assert_eq!(dominant.members, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(dominant.internal_edges, 14);
+    let expected_density = 14.0_f32 / 15.0_f32;
+    assert!((dominant.density - expected_density).abs() < 1e-6);
+
+    // Verify synchronous multi-round peeling matches reference formula
+    let mut ref_nodes = vec![0, 1, 2, 3, 4, 5, 6, 7];
+    let edge_set: HashSet<(usize, usize)> = pair_matches
+        .iter()
+        .filter(|p| p.duration_ms >= 30_000)
+        .map(|p| (p.left_index.min(p.right_index), p.left_index.max(p.right_index)))
+        .collect();
+    loop {
+        let min_degree = 2_usize.max(
+            ((ref_nodes.len().saturating_sub(1) as f32) * TAIL_CLUSTER_MIN_DEGREE_FRACTION).ceil()
+                as usize,
+        );
+        let next = ref_nodes
+            .iter()
+            .copied()
+            .filter(|&u| {
+                ref_nodes
+                    .iter()
+                    .filter(|&&v| v != u && edge_set.contains(&(u.min(v), u.max(v))))
+                    .count()
+                    >= min_degree
+            })
+            .collect::<Vec<_>>();
+        if next.len() == ref_nodes.len() {
+            break;
+        }
+        ref_nodes = next;
+    }
+    assert_eq!(dominant.members, ref_nodes);
+
+    let attachments = build_tail_attachments(&pair_matches, candidate_count, &dominant);
+    assert_eq!(attachments.len(), 7);
+    for core_node in 0..6 {
+        assert_eq!(attachments[core_node].index, core_node);
+        assert_eq!(attachments[core_node].duration_ms, 30_000);
+    }
+    assert_eq!(attachments[6].index, 8);
+    assert_eq!(attachments[6].duration_ms, 25_000);
+}
+
+#[test]
+fn focus_clustering_skips_when_absent_undecoded_or_applied_and_resumes_on_new_coalesced_focus() {
+    let shared_tail = repeated_tail(1, 65);
+    let candidates = (0..10)
+        .map(|i| candidate(&format!("track-{i}"), 90_000))
+        .collect::<Vec<_>>();
+    let signatures = (0..10)
+        .map(|i| signature(&[(i % 4) + 2, ((i + 1) % 4) + 2], &shared_tail))
+        .collect::<Vec<_>>();
+
+    let focus_a = AudioTailTrimFocusMusic {
+        url: candidates[0].url.clone(),
+        path: candidates[0].path.clone(),
+        start_ms: candidates[0].start_ms,
+        end_ms: candidates[0].end_ms,
+    };
+    let focus_b = AudioTailTrimFocusMusic {
+        url: candidates[5].url.clone(),
+        path: candidates[5].path.clone(),
+        start_ms: candidates[5].start_ms,
+        end_ms: candidates[5].end_ms,
+    };
+
+    let mut state = IncrementalAudioTailTrimState::new();
+    let mut applied_trim_keys = HashSet::new();
+    let mut absorbed_focus = None::<AudioTailTrimFocusMusic>;
+
+    // 1. Absent focus -> never evaluates focus clustering
+    assert!(!should_evaluate_audio_tail_trim_focus(
+        &state.candidates,
+        None,
+        &applied_trim_keys,
+    ));
+
+    // 2. Focus not yet decoded -> never evaluates focus clustering
+    assert!(!should_evaluate_audio_tail_trim_focus(
+        &state.candidates,
+        Some(&focus_a),
+        &applied_trim_keys,
+    ));
+
+    // Push tracks 0, 1, 2 with focus_a active
+    for i in 0..3 {
+        state.push_candidate(candidates[i].clone(), signatures[i].clone());
+        let active_focus = absorbed_focus.clone().or_else(|| Some(focus_a.clone()));
+        if let Some((_resolved, focus_plan)) =
+            state.evaluate_focus_plan(active_focus.as_ref(), &applied_trim_keys)
+        {
+            let focus_plan = filter_unapplied_audio_tail_trim_plan(focus_plan, &applied_trim_keys);
+            assert_eq!(focus_plan.len(), 1);
+            assert_eq!(focus_plan[0].url, focus_a.url);
+            applied_trim_keys.extend(focus_plan.iter().map(audio_tail_trim_key));
+            clear_applied_absorbed_focus(&mut absorbed_focus, &applied_trim_keys);
+        }
+    }
+    assert_eq!(state.focus_clustering_calls, 1);
+    assert!(applied_trim_keys.contains(&focus_a.trim_key()));
+
+    // 3. Post-focus loop iterations (tracks 3, 4) -> ZERO focus clustering calls
+    for i in 3..5 {
+        state.push_candidate(candidates[i].clone(), signatures[i].clone());
+        let active_focus = absorbed_focus.clone().or_else(|| Some(focus_a.clone()));
+        assert!(
+            state
+                .evaluate_focus_plan(active_focus.as_ref(), &applied_trim_keys)
+                .is_none()
+        );
+    }
+    assert_eq!(
+        state.focus_clustering_calls, 1,
+        "post-focus iterations must perform zero focus clustering calls"
+    );
+
+    // 4. New coalesced focus_b arrives before track 5 is decoded -> skipped while undecoded
+    assert!(!should_evaluate_audio_tail_trim_focus(
+        &state.candidates,
+        Some(&focus_b),
+        &applied_trim_keys,
+    ));
+    absorbed_focus = Some(focus_b.clone());
+    state.push_candidate(candidates[5].clone(), signatures[5].clone());
+    let active_focus = absorbed_focus.clone().or_else(|| Some(focus_a.clone()));
+    let (_resolved, focus_plan) = state
+        .evaluate_focus_plan(active_focus.as_ref(), &applied_trim_keys)
+        .expect("new coalesced focus should resume focus clustering");
+    assert_eq!(focus_plan.len(), 1);
+    assert_eq!(focus_plan[0].url, focus_b.url);
+    assert_eq!(state.focus_clustering_calls, 2);
+
+    applied_trim_keys.extend(focus_plan.iter().map(audio_tail_trim_key));
+    clear_applied_absorbed_focus(&mut absorbed_focus, &applied_trim_keys);
+    assert_eq!(
+        absorbed_focus, None,
+        "absorbed_focus should be cleared after its trim applies"
+    );
+
+    // 5. Remaining tracks (6..10) -> ZERO additional focus clustering calls
+    for i in 6..10 {
+        state.push_candidate(candidates[i].clone(), signatures[i].clone());
+        let active_focus = absorbed_focus.clone().or_else(|| Some(focus_a.clone()));
+        assert!(
+            state
+                .evaluate_focus_plan(active_focus.as_ref(), &applied_trim_keys)
+                .is_none()
+        );
+    }
+    assert_eq!(state.focus_clustering_calls, 2);
+    assert_eq!(state.suffix_match_calls, 10 * 9 / 2);
+}
+
+#[test]
+fn incremental_matching_and_clustering_runs_on_spawn_blocking_thread() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime should initialize");
+
+    let shared_tail = repeated_tail(1, 65);
+    let candidates = (0..5)
+        .map(|i| candidate(&format!("blocking-{i}"), 90_000))
+        .collect::<Vec<_>>();
+    let signatures = (0..5)
+        .map(|i| signature(&[(i % 3) + 2, ((i + 1) % 3) + 2], &shared_tail))
+        .collect::<Vec<_>>();
+    let expected = resolve_audio_tail_trim_evidence(&signatures);
+
+    runtime.block_on(async move {
+        let async_thread = std::thread::current().id();
+        let mut state = IncrementalAudioTailTrimState::new();
+        for (cand, sig) in candidates.into_iter().zip(signatures.into_iter()) {
+            let (next_state, blocking_thread) = tokio::task::spawn_blocking(move || {
+                state.push_candidate(cand, sig);
+                (state, std::thread::current().id())
+            })
+            .await
+            .expect("spawn_blocking task should succeed");
+            assert_ne!(blocking_thread, async_thread);
+            state = next_state;
+        }
+        let (resolved, blocking_thread) = tokio::task::spawn_blocking(move || {
+            let resolved = state.resolve_final_evidence();
+            (resolved, std::thread::current().id())
+        })
+        .await
+        .expect("final resolution spawn_blocking task should succeed");
+        assert_ne!(blocking_thread, async_thread);
+        assert_eq!(resolved, expected);
+    });
 }
