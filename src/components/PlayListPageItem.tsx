@@ -98,6 +98,35 @@ export function resolvePlayListPageItemCommittedText(args: {
   return args.torphStage === "idle" ? args.nextText : args.currentCommittedText;
 }
 
+export type PlayListPageItemKeyboardShortcutEvent = {
+  key: string;
+  shiftKey: boolean;
+  altKey?: boolean;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+};
+
+export function isPlayListPageItemSettingsShortcut(event: PlayListPageItemKeyboardShortcutEvent) {
+  if (event.altKey || event.ctrlKey || event.metaKey) {
+    return false;
+  }
+
+  return event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey);
+}
+
+export function shouldCommitPlayListPageItemFromKeyboard(args: {
+  event: PlayListPageItemKeyboardShortcutEvent;
+  gesture: PlayListPageItemViewModel["commitGesture"];
+}) {
+  return (
+    isPlayListPageItemSettingsShortcut(args.event) &&
+    shouldCommitPlayListPageItem({
+      button: 2,
+      gesture: args.gesture,
+    })
+  );
+}
+
 export function PlayListPageItem({
   viewModel,
   containerRef,
@@ -212,6 +241,15 @@ export function PlayListPageItem({
         transition={{ duration: 0.3, ease: "easeOut" }}
       >
         <PlayItem
+          ariaKeyShortcuts={
+            shouldCommitPlayListPageItem({
+              button: 2,
+              gesture: viewModel.commitGesture,
+            })
+              ? "Shift+F10 ContextMenu"
+              : undefined
+          }
+          buttonTabIndex={viewModel.isHiddenInPlay ? -1 : undefined}
           className={resolvePlayListPageItemTitleFrameClassName(titleHoverClassName)}
           handoffTone={viewModel.handoffTone}
           isPlaybackPreparing={viewModel.isPlaybackPreparing}
@@ -227,6 +265,21 @@ export function PlayListPageItem({
           onOpenSpectrum={onOpenSpectrum}
           onOpenSpectrumPointerDown={onOpenSpectrumPointerDown}
           onTitleLayoutAnimationComplete={onLayoutAnimationComplete}
+          onKeyDown={(event) => {
+            if (
+              shouldCommitPlayListPageItemFromKeyboard({
+                event,
+                gesture: viewModel.commitGesture,
+              })
+            ) {
+              event.preventDefault();
+              recordTrace(
+                "playlist-item-keyboard-settings",
+                createTracePayload({ key: event.key }),
+              );
+              onCommit();
+            }
+          }}
           onTorphStageChange={(stage) => {
             const nextCommittedText = resolvePlayListPageItemCommittedText({
               currentCommittedText: committedTextRef.current,

@@ -5,6 +5,7 @@ import { app_state, getPlatform } from "@/lib/utils";
 import App from "./App";
 import { ensureAppLogicStarted } from "./flow/appLogic";
 import { AppBootstrapProvider, useAppBootstrap } from "./flow/bootstrap";
+import { MotionPreferenceProvider } from "./components/motionPreference";
 import MacOSControlsPortal from "./windowctrl/macos";
 import WindowsControlsPortal from "./windowctrl/windows";
 
@@ -44,8 +45,10 @@ if (rootEl) {
   root.render(
     <React.StrictMode>
       <AppBootstrapProvider>
-        <WindowControlsRoot />
-        <App />
+        <MotionPreferenceProvider>
+          <WindowControlsRoot />
+          <App />
+        </MotionPreferenceProvider>
       </AppBootstrapProvider>
     </React.StrictMode>,
   );

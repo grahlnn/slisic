@@ -225,6 +225,203 @@ function unwrapCrabResult<T>(result: T | CrabResultLike<T>): T {
   return result as T;
 }
 
+export interface SpectrumPlaybackStatusControlTarget {
+  commitPlaybackStatus(status: SpectrumPlaybackSessionStatus): void;
+}
+
+export interface SpectrumPlaybackStatusPollerTimer<TTimeoutId = ReturnType<typeof setTimeout>> {
+  clearTimeout(id: TTimeoutId): void;
+  setTimeout(callback: () => void, delayMs: number): TTimeoutId;
+}
+
+export interface SpectrumPlaybackStatusPollerOptions<TTimeoutId = ReturnType<typeof setTimeout>> {
+  isDocumentHidden?: () => boolean;
+  onError?: (error: unknown) => void;
+  onStatus: (status: SpectrumPlaybackSessionStatus) => void;
+  pollIntervalMs: number;
+  readStatus: () => Promise<SpectrumPlaybackSessionStatus>;
+  timer?: SpectrumPlaybackStatusPollerTimer<TTimeoutId>;
+}
+
+export interface SpectrumPlaybackStatusPoller {
+  dispose(): void;
+  handleVisibilityChange(): void;
+  handleWindowFocus(): void;
+  refresh(): Promise<void>;
+  syncStatus(status: SpectrumPlaybackSessionStatus): void;
+}
+
+export function shouldContinueSpectrumPlaybackStatusPolling(args: {
+  documentHidden: boolean;
+  status: SpectrumPlaybackSessionStatus;
+}): boolean {
+  return !args.documentHidden && args.status !== null && args.status.playing && !args.status.paused;
+}
+
+export function fanOutSpectrumPlaybackStatusToControls(args: {
+  controls: ReadonlyMap<string, SpectrumPlaybackStatusControlTarget>;
+  status: SpectrumPlaybackSessionStatus;
+}) {
+  const statusIdentity = resolveSpectrumPlaybackStatusIdentity(args.status);
+
+  for (const [identityKey, control] of args.controls.entries()) {
+    control.commitPlaybackStatus(
+      statusIdentity !== null && identityKey === statusIdentity.key ? args.status : null,
+    );
+  }
+}
+
+export function syncSpectrumPlaybackControlWithStatus(args: {
+  control: SpectrumPlaybackStatusControlTarget;
+  identityKey: string;
+  status: SpectrumPlaybackSessionStatus;
+}) {
+  const statusIdentity = resolveSpectrumPlaybackStatusIdentity(args.status);
+  args.control.commitPlaybackStatus(
+    statusIdentity !== null && args.identityKey === statusIdentity.key ? args.status : null,
+  );
+}
+
+export function createSpectrumPlaybackStatusPoller<TTimeoutId = ReturnType<typeof setTimeout>>(
+  options: SpectrumPlaybackStatusPollerOptions<TTimeoutId>,
+): SpectrumPlaybackStatusPoller {
+  const isDocumentHidden = options.isDocumentHidden ?? (() => false);
+  const timer: SpectrumPlaybackStatusPollerTimer<TTimeoutId> =
+    options.timer ??
+    ({
+      clearTimeout: (id: ReturnType<typeof setTimeout>) => globalThis.clearTimeout(id),
+      setTimeout: (callback: () => void, delayMs: number) =>
+        globalThis.setTimeout(callback, delayMs),
+    } as unknown as SpectrumPlaybackStatusPollerTimer<TTimeoutId>);
+
+  let disposed = false;
+  let inFlight: Promise<void> | null = null;
+  let activeRequestId = 0;
+  let lastStatus: SpectrumPlaybackSessionStatus = null;
+  let statusEpoch = 0;
+  let timeoutId: TTimeoutId | null = null;
+
+  function clearScheduledTick() {
+    if (timeoutId !== null) {
+      timer.clearTimeout(timeoutId);
+      timeoutId = null;
+    }
+  }
+
+  function scheduleNextTickIfActive() {
+    clearScheduledTick();
+    if (disposed || inFlight !== null) {
+      return;
+    }
+
+    if (
+      shouldContinueSpectrumPlaybackStatusPolling({
+        documentHidden: isDocumentHidden(),
+        status: lastStatus,
+      })
+    ) {
+      timeoutId = timer.setTimeout(() => {
+        timeoutId = null;
+        void refresh();
+      }, options.pollIntervalMs);
+    }
+  }
+
+  function refresh(): Promise<void> {
+    if (disposed) {
+      return Promise.resolve();
+    }
+
+    if (isDocumentHidden()) {
+      clearScheduledTick();
+      return Promise.resolve();
+    }
+
+    if (inFlight !== null) {
+      return inFlight;
+    }
+
+    clearScheduledTick();
+    const requestEpoch = statusEpoch;
+    const requestId = ++activeRequestId;
+    const request = (async () => {
+      try {
+        const status = await options.readStatus();
+        if (disposed || requestEpoch !== statusEpoch) {
+          return;
+        }
+
+        lastStatus = status;
+        options.onStatus(status);
+      } catch (error) {
+        if (disposed || requestEpoch !== statusEpoch) {
+          return;
+        }
+
+        lastStatus = null;
+        options.onError?.(error);
+        options.onStatus(null);
+      } finally {
+        if (activeRequestId === requestId) {
+          inFlight = null;
+        }
+
+        if (!disposed) {
+          scheduleNextTickIfActive();
+        }
+      }
+    })();
+
+    inFlight = request;
+    return request;
+  }
+
+  function syncStatus(status: SpectrumPlaybackSessionStatus) {
+    if (disposed) {
+      return;
+    }
+
+    statusEpoch += 1;
+    lastStatus = status;
+    scheduleNextTickIfActive();
+  }
+
+  function handleVisibilityChange() {
+    if (disposed) {
+      return;
+    }
+
+    if (isDocumentHidden()) {
+      clearScheduledTick();
+      return;
+    }
+
+    void refresh();
+  }
+
+  function handleWindowFocus() {
+    if (disposed || isDocumentHidden()) {
+      return;
+    }
+
+    void refresh();
+  }
+
+  function dispose() {
+    disposed = true;
+    statusEpoch += 1;
+    clearScheduledTick();
+  }
+
+  return {
+    dispose,
+    handleVisibilityChange,
+    handleWindowFocus,
+    refresh,
+    syncStatus,
+  };
+}
+
 export const crabSpectrumPlaybackSessionPorts: SpectrumPlaybackSessionPorts = {
   async getPlaybackStatus() {
     return unwrapCrabResult<SpectrumPlaybackSessionStatus>(await crab.getPlaybackStatus());

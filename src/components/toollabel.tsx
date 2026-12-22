@@ -5,11 +5,19 @@ import {
   useState,
   type ComponentProps,
   type CSSProperties,
+  type FocusEvent,
+  type KeyboardEvent,
 } from "react";
 import { cn } from "@/lib/utils";
 import { AnimatePresence, motion } from "motion/react";
 import { createPortal } from "react-dom";
 import { Torph } from "@grahlnn/comps";
+import {
+  focusFirstInPortalOverlay,
+  handlePortalOverlayTabKeyDown,
+  isTargetWithinElements,
+  resolvePortalFocusBlurDisposition,
+} from "./portalFocus";
 import {
   closedToolLabelHoverLease,
   resolveToolLabelHoverLeaseUpdate,
@@ -133,9 +141,24 @@ function ToolLabelOverlayBody({ tool }: { tool: React.ReactNode }) {
  * two branches would either reintroduce the compositing bug for portal use cases
  * or force every inline overlay to pay the global measurement/scroll-sync cost.
  */
+export function resolveToolLabelHostTabIndex(args: {
+  explicitTabIndex?: number;
+  hasTool: boolean;
+  interactionDisabled: boolean;
+}) {
+  if (args.explicitTabIndex !== undefined) {
+    return args.explicitTabIndex;
+  }
+
+  return args.hasTool && !args.interactionDisabled ? 0 : undefined;
+}
+
 function ToolLabelPortalOverlay({
   anchorRef,
   overlayRef,
+  onBlur,
+  onFocus,
+  onKeyDown,
   onMouseEnter,
   onMouseLeave,
   tool,
@@ -143,6 +166,9 @@ function ToolLabelPortalOverlay({
 }: {
   anchorRef: React.RefObject<HTMLDivElement | null>;
   overlayRef: React.RefObject<HTMLDivElement | null>;
+  onBlur: (event: FocusEvent<HTMLDivElement>) => void;
+  onFocus: () => void;
+  onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
   onMouseEnter: () => void;
   onMouseLeave: (event: React.MouseEvent<HTMLDivElement>) => void;
   tool: React.ReactNode;
@@ -212,6 +238,9 @@ function ToolLabelPortalOverlay({
     <div
       data-tool-label-overlay="true"
       ref={overlayRef}
+      onFocus={onFocus}
+      onBlur={onBlur}
+      onKeyDown={onKeyDown}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
       className={cn("pointer-events-none fixed", TOOL_LABEL_OVERLAY_CLASS_NAME)}
@@ -238,6 +267,7 @@ export function ToolLabel({
   toolLayer = "inline",
   toolAnchor = "left",
   textRenderMode = "torph",
+  tabIndex,
 }: {
   text: string;
   textClassName?: string;
@@ -257,9 +287,22 @@ export function ToolLabel({
   const [isLayoutAnimating, setIsLayoutAnimating] = useState(false);
   const resolvedTextClassName = textClassName ?? "";
   const rootRef = useRef<HTMLDivElement>(null);
+  const onRootNodeChangeRef = useRef(onRootNodeChange);
   const textRef = useRef<HTMLDivElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
   const hoverSyncFrameRef = useRef<number | null>(null);
+  const blurCheckFrameRef = useRef<number | null>(null);
+  const focusDismissedRef = useRef(false);
+  const suppressFocusReopenRef = useRef(false);
+
+  useLayoutEffect(() => {
+    onRootNodeChangeRef.current = onRootNodeChange;
+  }, [onRootNodeChange]);
+
+  const setRootNode = useCallback((node: HTMLDivElement | null) => {
+    rootRef.current = node;
+    onRootNodeChangeRef.current?.(node);
+  }, []);
   const hasTool = Boolean(tool);
   const effectiveInteractionDisabled = interactionDisabled || isLayoutAnimating;
   const previousEffectiveInteractionDisabledRef = useRef(effectiveInteractionDisabled);
@@ -268,10 +311,39 @@ export function ToolLabel({
     hasTool,
     interactionDisabled: effectiveInteractionDisabled,
   });
+  const hostTabIndex = resolveToolLabelHostTabIndex({
+    explicitTabIndex: tabIndex,
+    hasTool,
+    interactionDisabled: effectiveInteractionDisabled,
+  });
 
   function containsTarget(container: HTMLElement | null, target: EventTarget | null) {
     return target instanceof Node && !!container?.contains(target);
   }
+
+  const hasActiveKeyboardFocus = useCallback(() => {
+    const ownerDocument = rootRef.current?.ownerDocument;
+    if (!ownerDocument || focusDismissedRef.current) {
+      return false;
+    }
+
+    return isTargetWithinElements(ownerDocument.activeElement, [
+      rootRef.current,
+      overlayRef.current,
+    ]);
+  }, []);
+
+  const clearPendingBlurCheck = useCallback(() => {
+    const ownerWindow = rootRef.current?.ownerDocument.defaultView;
+
+    if (!ownerWindow || blurCheckFrameRef.current === null) {
+      blurCheckFrameRef.current = null;
+      return;
+    }
+
+    ownerWindow.cancelAnimationFrame(blurCheckFrameRef.current);
+    blurCheckFrameRef.current = null;
+  }, []);
 
   const clearPendingHoverSync = useCallback(() => {
     const ownerWindow = rootRef.current?.ownerDocument.defaultView;
@@ -285,19 +357,23 @@ export function ToolLabel({
     hoverSyncFrameRef.current = null;
   }, []);
 
-  const syncHoverStateFromPointer = useCallback(() => {
-    const root = rootRef.current;
-    const hoverTarget = hoverMode === "group" ? root?.closest(".group") : root;
-    const nextLease = resolveToolLabelHoverLeaseFromPointerProbe({
-      interactionDisabled: effectiveInteractionDisabled,
-      hasTool,
-      pointerPosition: readToolLabelPointerPosition(root?.ownerDocument ?? null),
-      hoverTarget: hoverTarget instanceof HTMLElement ? hoverTarget : null,
-      overlay: overlayRef.current,
-    });
+  const syncHoverStateFromPointer = useCallback(
+    (hasFocusOverride?: boolean) => {
+      const root = rootRef.current;
+      const hoverTarget = hoverMode === "group" ? root?.closest(".group") : root;
+      const nextLease = resolveToolLabelHoverLeaseFromPointerProbe({
+        interactionDisabled: effectiveInteractionDisabled,
+        hasTool,
+        hasFocus: hasFocusOverride ?? hasActiveKeyboardFocus(),
+        pointerPosition: readToolLabelPointerPosition(root?.ownerDocument ?? null),
+        hoverTarget: hoverTarget instanceof HTMLElement ? hoverTarget : null,
+        overlay: overlayRef.current,
+      });
 
-    setHoverLease((current) => resolveToolLabelHoverLeaseUpdate(current, nextLease));
-  }, [effectiveInteractionDisabled, hasTool, hoverMode]);
+      setHoverLease((current) => resolveToolLabelHoverLeaseUpdate(current, nextLease));
+    },
+    [effectiveInteractionDisabled, hasActiveKeyboardFocus, hasTool, hoverMode],
+  );
 
   const scheduleHoverSync = useCallback(() => {
     const ownerWindow = rootRef.current?.ownerDocument.defaultView;
@@ -324,6 +400,7 @@ export function ToolLabel({
       return;
     }
 
+    focusDismissedRef.current = false;
     setHoverLease({
       kind: "open",
       source: "target",
@@ -338,11 +415,153 @@ export function ToolLabel({
       return;
     }
 
+    if (hasActiveKeyboardFocus()) {
+      setHoverLease((current) =>
+        resolveToolLabelHoverLeaseUpdate(current, {
+          kind: "open",
+          source: "focus",
+        }),
+      );
+      return;
+    }
+
     setHoverLease({
       kind: "closed",
       reason: "outside",
     });
   }
+
+  const handleFocusIn = useCallback(() => {
+    clearPendingBlurCheck();
+    if (suppressFocusReopenRef.current) {
+      suppressFocusReopenRef.current = false;
+      return;
+    }
+
+    focusDismissedRef.current = false;
+    if (effectiveInteractionDisabled || !hasTool) {
+      setHoverLease({
+        kind: "closed",
+        reason: effectiveInteractionDisabled ? "disabled" : "missing-tool",
+      });
+      return;
+    }
+
+    setHoverLease((current) =>
+      resolveToolLabelHoverLeaseUpdate(current, {
+        kind: "open",
+        source: "focus",
+      }),
+    );
+  }, [clearPendingBlurCheck, effectiveInteractionDisabled, hasTool]);
+
+  const handleFocusBlur = useCallback(
+    (event: FocusEvent<HTMLElement>) => {
+      const containers = [rootRef.current, overlayRef.current];
+      const disposition = resolvePortalFocusBlurDisposition({
+        relatedTarget: event.relatedTarget,
+        containers,
+      });
+
+      if (disposition === "stay") {
+        return;
+      }
+
+      if (disposition === "leave") {
+        clearPendingBlurCheck();
+        focusDismissedRef.current = false;
+        syncHoverStateFromPointer(false);
+        return;
+      }
+
+      clearPendingBlurCheck();
+      const ownerDocument = rootRef.current?.ownerDocument ?? event.currentTarget.ownerDocument;
+      const ownerWindow = ownerDocument.defaultView;
+      if (!ownerWindow) {
+        if (!isTargetWithinElements(ownerDocument.activeElement, containers)) {
+          focusDismissedRef.current = false;
+          syncHoverStateFromPointer(false);
+        }
+        return;
+      }
+
+      blurCheckFrameRef.current = ownerWindow.requestAnimationFrame(() => {
+        blurCheckFrameRef.current = null;
+        if (
+          !isTargetWithinElements(ownerDocument.activeElement, [
+            rootRef.current,
+            overlayRef.current,
+          ])
+        ) {
+          focusDismissedRef.current = false;
+          syncHoverStateFromPointer(false);
+        }
+      });
+    },
+    [clearPendingBlurCheck, syncHoverStateFromPointer],
+  );
+
+  const handleEscapeKey = useCallback(
+    (event: KeyboardEvent<HTMLElement>) => {
+      if (event.key !== "Escape" || !isOverlayVisible) {
+        return false;
+      }
+
+      event.preventDefault();
+      event.stopPropagation();
+      clearPendingHoverSync();
+      focusDismissedRef.current = true;
+      setHoverLease({
+        kind: "closed",
+        reason: "dismissed",
+      });
+
+      const root = rootRef.current;
+      if (root && root.ownerDocument.activeElement !== root) {
+        suppressFocusReopenRef.current = true;
+        root.focus();
+      }
+
+      return true;
+    },
+    [clearPendingHoverSync, isOverlayVisible],
+  );
+
+  const handleRootKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>) => {
+      if (handleEscapeKey(event)) {
+        return;
+      }
+
+      if (
+        toolLayer === "portal" &&
+        event.key === "Tab" &&
+        !event.shiftKey &&
+        isOverlayVisible &&
+        focusFirstInPortalOverlay(overlayRef.current)
+      ) {
+        event.preventDefault();
+      }
+    },
+    [handleEscapeKey, isOverlayVisible, toolLayer],
+  );
+
+  const handleOverlayKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>) => {
+      if (handleEscapeKey(event)) {
+        return;
+      }
+
+      if (toolLayer === "portal") {
+        handlePortalOverlayTabKeyDown({
+          event: event.nativeEvent,
+          anchor: rootRef.current,
+          overlay: overlayRef.current,
+        });
+      }
+    },
+    [handleEscapeKey, toolLayer],
+  );
 
   useLayoutEffect(() => {
     if (effectiveInteractionDisabled) {
@@ -392,8 +611,9 @@ export function ToolLabel({
   useLayoutEffect(() => {
     return () => {
       clearPendingHoverSync();
+      clearPendingBlurCheck();
     };
-  }, [clearPendingHoverSync]);
+  }, [clearPendingBlurCheck, clearPendingHoverSync]);
 
   useLayoutEffect(() => {
     const ownerDocument = rootRef.current?.ownerDocument;
@@ -471,6 +691,16 @@ export function ToolLabel({
         return;
       }
 
+      if (hasActiveKeyboardFocus()) {
+        setHoverLease((current) =>
+          resolveToolLabelHoverLeaseUpdate(current, {
+            kind: "open",
+            source: "focus",
+          }),
+        );
+        return;
+      }
+
       setHoverLease({
         kind: "closed",
         reason: "outside",
@@ -484,21 +714,24 @@ export function ToolLabel({
       group.removeEventListener("mouseenter", handleEnter);
       group.removeEventListener("mouseleave", handleLeave);
     };
-  }, [hoverMode, effectiveInteractionDisabled, tool]);
+  }, [hoverMode, effectiveInteractionDisabled, hasActiveKeyboardFocus, tool]);
 
   return (
     <>
       <div
-        ref={(node) => {
-          rootRef.current = node;
-          onRootNodeChange?.(node);
-        }}
+        ref={setRootNode}
+        tabIndex={hostTabIndex}
+        aria-label={hostTabIndex !== undefined ? text : undefined}
+        onFocus={handleFocusIn}
+        onBlur={handleFocusBlur}
+        onKeyDown={handleRootKeyDown}
         onMouseEnter={hoverMode === "self" ? openOverlay : undefined}
         onMouseLeave={
           hoverMode === "self" ? (event) => closeOverlay(event.relatedTarget) : undefined
         }
         className={cn(
-          "relative inline-flex w-fit select-none items-center",
+          "relative inline-flex w-fit select-none items-center rounded-sm",
+          "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
           className,
           !isLayoutAnimating && restClassName,
         )}
@@ -533,6 +766,9 @@ export function ToolLabel({
               <ToolLabelPortalOverlay
                 anchorRef={rootRef}
                 overlayRef={overlayRef}
+                onFocus={handleFocusIn}
+                onBlur={handleFocusBlur}
+                onKeyDown={handleOverlayKeyDown}
                 onMouseEnter={openOverlay}
                 onMouseLeave={(event) => closeOverlay(event.relatedTarget)}
                 tool={tool}
@@ -542,6 +778,9 @@ export function ToolLabel({
               <div
                 data-tool-label-overlay="true"
                 ref={overlayRef}
+                onFocus={handleFocusIn}
+                onBlur={handleFocusBlur}
+                onKeyDown={handleOverlayKeyDown}
                 onMouseEnter={openOverlay}
                 onMouseLeave={(event) => closeOverlay(event.relatedTarget)}
                 className={cn(

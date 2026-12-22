@@ -2911,6 +2911,16 @@ fn collection_from_manifest(
     manifest: CollectionManifest,
     local_audio_files: &[LocalAudioFile],
 ) -> Result<Collection> {
+    if manifest.collection.enable_updates == Some(true) {
+        crate::domain::downloads::planning::parse_download_url(&manifest.collection.url).map_err(
+            |error| {
+                anyhow::anyhow!(
+                    "collection manifest with enable_updates enabled requires a valid http/https collection.url: {error}"
+                )
+            },
+        )?;
+    }
+
     let local_files_by_path = local_audio_files
         .iter()
         .map(|file| (file.relative_path.clone(), file))

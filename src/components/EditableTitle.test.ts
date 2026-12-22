@@ -203,6 +203,15 @@ describe("EditableTitle input state", () => {
       }),
       false,
     );
+    assert.equal(
+      resolveEditableTitleCursorShouldBlink({
+        cursorVisible: true,
+        isFocused: true,
+        isNewTitle: false,
+        reducedMotion: true,
+      }),
+      false,
+    );
   });
 
   test("keeps blink reset as an opacity concern instead of cursor identity", () => {
