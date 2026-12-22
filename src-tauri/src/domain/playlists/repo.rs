@@ -24,9 +24,13 @@ use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Weak};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use surrealdb::Surreal;
+use surrealdb::engine::local::Db;
 use surrealdb::types::{RecordId, Table};
 use surrealdb_types::{SurrealValue, ToSql};
 
@@ -36,6 +40,69 @@ tokio::task_local! {
 
 static COLLECTION_WRITE_COMPOSITION_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+static BOOTSTRAPPED_COLLECTION_GRAPH_DB: LazyLock<tokio::sync::Mutex<Option<Weak<Surreal<Db>>>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(None));
+
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CollectionReadMetricsSnapshot {
+    pub schema_ddl_queries: usize,
+    pub owner_edge_inspection_queries: usize,
+    pub collection_get_record_calls: usize,
+    pub collection_list_calls: usize,
+}
+
+#[cfg(test)]
+static TEST_SCHEMA_DDL_QUERIES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_OWNER_EDGE_INSPECTION_QUERIES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_COLLECTION_GET_RECORD_CALLS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_COLLECTION_LIST_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_collection_read_metrics() {
+    TEST_SCHEMA_DDL_QUERIES.store(0, Ordering::SeqCst);
+    TEST_OWNER_EDGE_INSPECTION_QUERIES.store(0, Ordering::SeqCst);
+    TEST_COLLECTION_GET_RECORD_CALLS.store(0, Ordering::SeqCst);
+    TEST_COLLECTION_LIST_CALLS.store(0, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn snapshot_collection_read_metrics() -> CollectionReadMetricsSnapshot {
+    CollectionReadMetricsSnapshot {
+        schema_ddl_queries: TEST_SCHEMA_DDL_QUERIES.load(Ordering::SeqCst),
+        owner_edge_inspection_queries: TEST_OWNER_EDGE_INSPECTION_QUERIES.load(Ordering::SeqCst),
+        collection_get_record_calls: TEST_COLLECTION_GET_RECORD_CALLS.load(Ordering::SeqCst),
+        collection_list_calls: TEST_COLLECTION_LIST_CALLS.load(Ordering::SeqCst),
+    }
+}
+
+#[inline]
+fn record_test_schema_ddl_query() {
+    #[cfg(test)]
+    TEST_SCHEMA_DDL_QUERIES.fetch_add(1, Ordering::SeqCst);
+}
+
+#[inline]
+fn record_test_owner_edge_inspection_query() {
+    #[cfg(test)]
+    TEST_OWNER_EDGE_INSPECTION_QUERIES.fetch_add(1, Ordering::SeqCst);
+}
+
+#[inline]
+fn record_test_collection_get_record_call() {
+    #[cfg(test)]
+    TEST_COLLECTION_GET_RECORD_CALLS.fetch_add(1, Ordering::SeqCst);
+}
+
+#[inline]
+fn record_test_collection_list_call() {
+    #[cfg(test)]
+    TEST_COLLECTION_LIST_CALLS.fetch_add(1, Ordering::SeqCst);
+}
 
 const PLAYLIST_PLAYBACK_RANDOM_SINGLE_OWNER_ATTEMPT_LIMIT: usize = 16;
 const PLAYLIST_PLAYBACK_RANDOM_WINDOW_OWNER_ATTEMPT_LIMIT: usize = 96;
@@ -113,22 +180,25 @@ fn scoped_collection_owner(record: &RecordId) -> Option<CollectionGroupOwner> {
         .flatten()
 }
 
+pub async fn initialize_collection_graph_on_startup() -> Result<()> {
+    ensure_collection_graph_schema().await?;
+    normalize_all_required_owner_edges().await?;
+    Ok(())
+}
+
 pub async fn list_collections() -> Result<Vec<Collection>> {
     ensure_collection_graph_schema().await?;
 
+    record_test_collection_list_call();
     match Collection::list().await {
-        Ok(collections) => {
-            let mut hydrated = Vec::with_capacity(collections.len());
-
-            for collection in collections {
-                let Some(full) = get_collection_by_url(&collection.url).await? else {
-                    continue;
-                };
-
-                hydrated.push(full);
+        Ok(collections) => Ok(collections),
+        Err(error) if is_duplicate_required_owner_edge_error(&error) => {
+            if normalize_all_required_owner_edges().await? {
+                record_test_collection_list_call();
+                Collection::list().await
+            } else {
+                Err(error)
             }
-
-            Ok(hydrated)
         }
         Err(error) => match classify_db_error(&error) {
             DBError::MissingTable(_) => Ok(vec![]),
@@ -546,9 +616,10 @@ pub async fn get_collection_by_url(url: &str) -> Result<Option<Collection>> {
     else {
         return Ok(None);
     };
-    normalize_collection_music_required_owner_edges(&record).await?;
 
-    Ok(Some(Collection::get_record(record).await?))
+    Ok(Some(
+        get_collection_record_with_owner_edge_fallback(record).await?,
+    ))
 }
 
 pub async fn get_collection_by_name(name: &str) -> Result<Option<Collection>> {
@@ -558,9 +629,32 @@ pub async fn get_collection_by_name(name: &str) -> Result<Option<Collection>> {
     else {
         return Ok(None);
     };
-    normalize_collection_music_required_owner_edges(&record).await?;
 
-    Ok(Some(Collection::get_record(record).await?))
+    Ok(Some(
+        get_collection_record_with_owner_edge_fallback(record).await?,
+    ))
+}
+
+fn is_duplicate_required_owner_edge_error(error: &anyhow::Error) -> bool {
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("required relate field received multiple relation edges")
+        || message.contains("multiple relation edges")
+}
+
+async fn get_collection_record_with_owner_edge_fallback(record: RecordId) -> Result<Collection> {
+    record_test_collection_get_record_call();
+    match Collection::get_record(record.clone()).await {
+        Ok(collection) => Ok(collection),
+        Err(error) if is_duplicate_required_owner_edge_error(&error) => {
+            if normalize_collection_music_required_owner_edges(&record).await? {
+                record_test_collection_get_record_call();
+                Collection::get_record(record).await
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub async fn get_playlist_by_name(name: &str) -> Result<Option<PlayList>> {
@@ -1766,10 +1860,79 @@ async fn normalize_playlist_extra_required_owner_edges(record: &RecordId) -> Res
 }
 
 async fn normalize_collection_music_required_owner_edges(record: &RecordId) -> Result<bool> {
+    record_test_owner_edge_inspection_query();
     let music_records = load_collection_music_ids(record).await?;
     let mut changed = false;
     for music_record in unique_record_ids(music_records.iter()) {
         changed |= normalize_music_required_owner_edges(&music_record).await?;
+    }
+
+    Ok(changed)
+}
+
+pub async fn normalize_all_required_owner_edges() -> Result<bool> {
+    let mut changed = normalize_all_required_owner_relation_edges(
+        "grouped",
+        Group::table_name(),
+        Music::table_name(),
+        "music_group_owner_edges_normalized",
+    )
+    .await?;
+    changed |= normalize_all_required_owner_relation_edges(
+        "include",
+        Collection::table_name(),
+        Group::table_name(),
+        "group_collection_owner_edges_normalized",
+    )
+    .await?;
+
+    Ok(changed)
+}
+
+async fn normalize_all_required_owner_relation_edges(
+    relation: &str,
+    owner_table: &str,
+    target_table: &str,
+    event: &str,
+) -> Result<bool> {
+    record_test_owner_edge_inspection_query();
+    let rows = load_all_relation_owner_edges(relation, owner_table, target_table).await?;
+    let mut edges_by_target: BTreeMap<String, (RecordId, Vec<RelationInEdgeRow>)> = BTreeMap::new();
+    for row in rows {
+        let key = row.target.to_sql();
+        edges_by_target
+            .entry(key)
+            .or_insert_with(|| (row.target.clone(), Vec::new()))
+            .1
+            .push(RelationInEdgeRow {
+                owner: row.owner,
+                position: row.position,
+            });
+    }
+
+    let mut changed = false;
+    for (_, (target, mut edges)) in edges_by_target {
+        if edges.len() <= 1 {
+            continue;
+        }
+        edges.sort_by(|left, right| {
+            left.position
+                .cmp(&right.position)
+                .then_with(|| left.owner.key.to_sql().cmp(&right.owner.key.to_sql()))
+        });
+        let Some(primary) = edges.first().cloned() else {
+            continue;
+        };
+        delete_music_relation_edges(relation, &target).await?;
+        replace_relation_edge(relation, &primary.owner, &target, primary.position).await?;
+        log::warn!(
+            target: "playlists",
+            "{event} relation={relation} record={:?} retained_owner={:?} duplicate_edges={}",
+            target,
+            primary.owner,
+            edges.len().saturating_sub(1)
+        );
+        changed = true;
     }
 
     Ok(changed)
@@ -1781,6 +1944,7 @@ async fn normalize_required_owner_relation_edges(
     owner_table: &str,
     event: &str,
 ) -> Result<(bool, Option<RecordId>)> {
+    record_test_owner_edge_inspection_query();
     let mut edges = load_relation_in_edges(relation, record, owner_table).await?;
     if edges.len() <= 1 {
         return Ok((false, edges.first().map(|edge| edge.owner.clone())));
@@ -2480,8 +2644,19 @@ async fn canonical_music_id_loudness_profile_evidence(
 
 /// Collection persistence owns its graph schema so callers never need to
 /// remember a separate bootstrap step before writing or hydrating musics.
+/// Schema bootstrap is memoized per active database handle lifecycle so
+/// steady-state reads avoid repeated DDL queries while fresh databases
+/// (including test `reinit_db` / `reset_db` cycles) always bootstrap cleanly.
 async fn ensure_collection_graph_schema() -> Result<()> {
     let db = get_db()?;
+    let mut bootstrapped = BOOTSTRAPPED_COLLECTION_GRAPH_DB.lock().await;
+    if bootstrapped
+        .as_ref()
+        .and_then(Weak::upgrade)
+        .is_some_and(|cached| Arc::ptr_eq(&cached, &db))
+    {
+        return Ok(());
+    }
 
     db.query(format!(
         "DEFINE TABLE IF NOT EXISTS {} SCHEMALESS;",
@@ -2489,14 +2664,18 @@ async fn ensure_collection_graph_schema() -> Result<()> {
     ))
     .await?
     .check()?;
+    record_test_schema_ddl_query();
 
     db.query("DEFINE TABLE IF NOT EXISTS includes TYPE RELATION SCHEMALESS;")
         .await?
         .check()?;
+    record_test_schema_ddl_query();
     db.query("DEFINE TABLE IF NOT EXISTS include TYPE RELATION SCHEMALESS;")
         .await?
         .check()?;
+    record_test_schema_ddl_query();
 
+    *bootstrapped = Some(Arc::downgrade(&db));
     Ok(())
 }
 
@@ -3787,6 +3966,37 @@ async fn load_relation_in_ids(
     Ok(result.take(0)?)
 }
 
+async fn load_all_relation_owner_edges(
+    relation: &str,
+    in_table: &str,
+    out_table: &str,
+) -> Result<Vec<RelationOwnerEdgeRow>> {
+    let db = get_db()?;
+    let mut result = match db
+        .query(
+            "SELECT in AS owner, out AS target, position FROM $rel WHERE record::tb(in) = $in_table AND record::tb(out) = $out_table;",
+        )
+        .bind(("rel", Table::from(relation)))
+        .bind(("in_table", in_table.to_string()))
+        .bind(("out_table", out_table.to_string()))
+        .await
+    {
+        Ok(result) => match result.check() {
+            Ok(result) => result,
+            Err(error) => match DBError::from(error) {
+                DBError::MissingTable(_) => return Ok(vec![]),
+                other => return Err(other.into()),
+            },
+        },
+        Err(error) => match classify_db_error(&error.into()) {
+            DBError::MissingTable(_) => return Ok(vec![]),
+            other => return Err(other.into()),
+        },
+    };
+
+    Ok(result.take(0)?)
+}
+
 async fn load_relation_in_edges(
     relation: &str,
     record: &RecordId,
@@ -4786,5 +4996,15 @@ struct GroupParentCollectionRecordRow {
     group_record: RecordId,
     #[serde(deserialize_with = "appdb::serde_utils::id::deserialize_record_id_or_compat_string")]
     collection_record: RecordId,
+    position: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, SurrealValue)]
+struct RelationOwnerEdgeRow {
+    #[serde(deserialize_with = "appdb::serde_utils::id::deserialize_record_id_or_compat_string")]
+    owner: RecordId,
+    #[serde(deserialize_with = "appdb::serde_utils::id::deserialize_record_id_or_compat_string")]
+    target: RecordId,
+    #[serde(default)]
     position: i64,
 }
