@@ -84,6 +84,20 @@ mod domain {
     }
 
     pub mod playlist_playback {
+        pub mod temporal_memory {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/domain/playlist_playback/temporal_memory.rs"
+            ));
+        }
+
+        mod temporal_memory_test {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/domain/playlist_playback/temporal_memory.test.rs"
+            ));
+        }
+
         pub mod symbolic_program {
             include!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -190,6 +204,13 @@ mod domain {
             include!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/src/domain/downloads/naming.rs"
+            ));
+        }
+
+        pub mod planning {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/domain/downloads/planning.rs"
             ));
         }
 

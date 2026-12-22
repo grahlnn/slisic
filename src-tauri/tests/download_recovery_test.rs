@@ -117,6 +117,10 @@ mod domain {
 }
 
 mod utils {
+    pub mod file {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/utils/file.rs"));
+    }
+
     pub mod binaries {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
