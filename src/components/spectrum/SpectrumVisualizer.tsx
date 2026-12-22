@@ -14,6 +14,7 @@ import { motion } from "motion/react";
 import { cn, os } from "@/lib/utils";
 import { crab, type HardwareHorizontalWheelEvent, type PlaybackStatusPayload } from "@/src/cmd";
 import { usePrefersDarkColorScheme } from "../colorScheme";
+import { useMotionPreference } from "../motionPreference";
 import {
   createPlaceholderWaveformSummary,
   createWaveformRenderDataStore,
@@ -138,7 +139,6 @@ export type {
   WaveformSelectionRange,
 } from "./SpectrumVisualizer.model";
 
-const PLAYBACK_STATUS_POLL_MS = 250;
 const WAVEFORM_TILE_CACHE_LIMIT = 256;
 const WAVEFORM_TILE_LOAD_CONCURRENCY = 2;
 const WAVEFORM_CANVAS_COLOR = {
@@ -187,6 +187,18 @@ void main() {
 
 export function resolveWaveformCanvasColor(args: { prefersDarkColorScheme: boolean }) {
   return args.prefersDarkColorScheme ? WAVEFORM_CANVAS_COLOR.dark : WAVEFORM_CANVAS_COLOR.light;
+}
+
+export function resolveWaveformLoadingShaderTime(args: {
+  nowMs: number;
+  reducedMotion?: boolean;
+  startTimeMs: number;
+}) {
+  if (args.reducedMotion) {
+    return 0;
+  }
+
+  return (args.nowMs - args.startTimeMs) / 1000;
 }
 
 export function resolveWaveformLoadingGridSize(args: {
@@ -304,6 +316,7 @@ type TrackSpectrumProps = {
     commitPlaybackStatus?: TrackSpectrumPlaybackStatusCommit,
   ) => void;
   onPlaybackControlReady?: (control: TrackSpectrumPlaybackControl | null) => void;
+  onPlaybackStatusChange?: TrackSpectrumPlaybackStatusCommit;
   playheadEnabled?: boolean;
   ports?: TrackSpectrumPorts;
   renderDataStore?: WaveformRenderDataStore;
@@ -1028,6 +1041,7 @@ function useWaveformLoadingRenderer(args: {
   canvasRef: RefObject<HTMLCanvasElement | null>;
   color: string;
   gridSize: WaveformLoadingGridSize;
+  reducedMotion: boolean;
   visible: boolean;
 }) {
   const latestArgsRef = useRef(args);
@@ -1059,12 +1073,27 @@ function useWaveformLoadingRenderer(args: {
       return undefined;
     }
 
+    stopWaveformLoadingRenderer(renderer);
     renderer.startTimeMs = readPerformanceNow(ownerWindow);
+
+    if (args.reducedMotion) {
+      drawWaveformLoadingRenderer({
+        canvas,
+        color: args.color,
+        gridSize: args.gridSize,
+        nowMs: renderer.startTimeMs,
+        reducedMotion: true,
+        renderer,
+      });
+      return () => {
+        stopWaveformLoadingRenderer(renderer);
+      };
+    }
 
     const render = () => {
       const latest = latestArgsRef.current;
       const currentCanvas = latest.canvasRef.current;
-      if (!latest.visible || !currentCanvas) {
+      if (!latest.visible || !currentCanvas || latest.reducedMotion) {
         stopWaveformLoadingRenderer(renderer);
         return;
       }
@@ -1074,6 +1103,7 @@ function useWaveformLoadingRenderer(args: {
         color: latest.color,
         gridSize: latest.gridSize,
         nowMs: readPerformanceNow(ownerWindow),
+        reducedMotion: false,
         renderer,
       });
       renderer.animationOwnerWindow = ownerWindow;
@@ -1085,7 +1115,7 @@ function useWaveformLoadingRenderer(args: {
     return () => {
       stopWaveformLoadingRenderer(renderer);
     };
-  }, [args.canvasRef, args.gridSize, args.visible]);
+  }, [args.canvasRef, args.color, args.gridSize, args.reducedMotion, args.visible]);
 
   useEffect(
     () => () => {
@@ -1100,6 +1130,7 @@ function usePlaybackController(args: {
   enabled: boolean;
   filePath: string | null;
   hostRef: RefObject<HTMLDivElement | null>;
+  onPlaybackStatusChange?: TrackSpectrumPlaybackStatusCommit;
   playbackPort: TrackSpectrumPlaybackPort;
   selectionRef: RefObject<WaveformSelectionRange | null>;
   summaryDurationMs: number;
@@ -1246,39 +1277,12 @@ function usePlaybackController(args: {
       return undefined;
     }
 
-    let cancelled = false;
-    const poll = async () => {
-      try {
-        const status = await args.playbackPort.getPlaybackStatus();
-        if (!cancelled) {
-          commitPlaybackStatus(status);
-        }
-      } catch (error) {
-        if (!cancelled) {
-          console.error("Failed to refresh waveform playback status", error);
-          commitPlaybackStatus(null);
-        }
-      }
-    };
-
-    void poll();
-    const ownerWindow = args.hostRef.current?.ownerDocument.defaultView ?? window;
-    const intervalId = ownerWindow.setInterval(poll, PLAYBACK_STATUS_POLL_MS);
     return () => {
-      cancelled = true;
-      ownerWindow.clearInterval(intervalId);
       stopAnimation();
       snapshotRef.current = null;
       localPlaybackSnapshotRef.current = null;
     };
-  }, [
-    args.enabled,
-    args.filePath,
-    args.hostRef,
-    args.playbackPort,
-    commitPlaybackStatus,
-    stopAnimation,
-  ]);
+  }, [args.enabled, args.filePath, commitPlaybackStatus, stopAnimation]);
 
   useLayoutEffect(() => {
     syncPlayhead();
@@ -1300,6 +1304,7 @@ function usePlaybackController(args: {
           return true;
         }
         commitPlaybackStatus(status);
+        latestArgsRef.current.onPlaybackStatusChange?.(status);
         return true;
       })
       .catch((error) => {
@@ -1316,9 +1321,15 @@ function usePlaybackController(args: {
     syncPlayhead();
     void (beginPromise ?? Promise.resolve(true))
       .then((didBegin) =>
-        didBegin ? latestArgsRef.current.playbackPort.cancelPlaybackSeek() : Promise.resolve(null),
+        didBegin
+          ? latestArgsRef.current.playbackPort.cancelPlaybackSeek().then((status) => {
+              commitPlaybackStatus(status);
+              latestArgsRef.current.onPlaybackStatusChange?.(status);
+            })
+          : Promise.resolve().then(() => {
+              commitPlaybackStatus(null);
+            }),
       )
-      .then(commitPlaybackStatus)
       .catch((error) => {
         console.error("Failed to cancel waveform playback seek", error);
       });
@@ -1339,6 +1350,7 @@ function usePlaybackController(args: {
         if (didBegin) {
           const status = await latestArgsRef.current.playbackPort.cancelPlaybackSeek();
           commitPlaybackStatus(status);
+          latestArgsRef.current.onPlaybackStatusChange?.(status);
         }
         return;
       }
@@ -1357,6 +1369,7 @@ function usePlaybackController(args: {
       dragPreviewInputRef.current = null;
       localPlaybackSnapshotRef.current = null;
       commitPlaybackStatus(status);
+      latestArgsRef.current.onPlaybackStatusChange?.(status);
     },
     [commitPlaybackStatus, syncPlayhead],
   );
@@ -1387,6 +1400,7 @@ function TrackSpectrumSession(props: TrackSpectrumProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loadingCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const prefersDarkColorScheme = usePrefersDarkColorScheme();
+  const { reducedMotion } = useMotionPreference();
   const waveformCanvasColor = resolveWaveformCanvasColor({ prefersDarkColorScheme });
   const placeholderSummary = useMemo(() => createPlaceholderWaveformSummary(), []);
   const waveformState = useTrackWaveformSummary({
@@ -1481,6 +1495,7 @@ function TrackSpectrumSession(props: TrackSpectrumProps) {
     enabled: props.playheadEnabled === true,
     filePath: props.filePath,
     hostRef,
+    onPlaybackStatusChange: props.onPlaybackStatusChange,
     playbackPort: ports.playback,
     selectionRef,
     summaryDurationMs: waveformState.summary.duration_ms,
@@ -1573,6 +1588,7 @@ function TrackSpectrumSession(props: TrackSpectrumProps) {
     canvasRef: loadingCanvasRef,
     color: waveformCanvasColor,
     gridSize: loadingGridSize,
+    reducedMotion,
     visible: sessionFrame.isLoading,
   });
 
@@ -1991,7 +2007,7 @@ function WaveformSelectionHandle(args: {
       <button
         type="button"
         aria-label={args.edge === "start" ? "Adjust start" : "Adjust end"}
-        className="pointer-events-auto absolute inset-y-0 w-5 cursor-ew-resize touch-none bg-transparent p-0 focus:outline-none"
+        className="focus-ring-inset pointer-events-auto absolute inset-y-0 w-5 cursor-ew-resize touch-none rounded-sm bg-transparent p-0"
         style={{ left: marker.handleCenterX, transform: "translateX(-50%)" }}
         onPointerCancel={args.onPointerCancel}
         onPointerDown={(event) => args.onPointerDown(args.edge, event)}
@@ -2044,7 +2060,7 @@ function WaveformPlayheadOverlay(args: {
       <button
         type="button"
         aria-label="Adjust playback position"
-        className="absolute inset-y-0 left-0 z-[5] w-7 -translate-x-1/2 cursor-ew-resize touch-none border-0 bg-transparent p-0 focus:outline-none"
+        className="focus-ring-inset absolute inset-y-0 left-0 z-[5] w-7 -translate-x-1/2 cursor-ew-resize touch-none rounded-sm border-0 bg-transparent p-0"
         style={{
           opacity: "var(--waveform-playhead-opacity, 0)",
           transform: "translate3d(var(--waveform-playhead-x, -9999px), 0, 0)",
@@ -2223,6 +2239,7 @@ function drawWaveformLoadingRenderer(args: {
   color: string;
   gridSize: WaveformLoadingGridSize;
   nowMs: number;
+  reducedMotion?: boolean;
   renderer: WaveformLoadingRenderer;
 }) {
   const renderer = args.renderer;
@@ -2251,7 +2268,14 @@ function drawWaveformLoadingRenderer(args: {
     Math.max(1, args.gridSize.columns),
     Math.max(1, args.gridSize.rows),
   );
-  gl.uniform1f(renderer.timeUniform, (args.nowMs - renderer.startTimeMs) / 1000);
+  gl.uniform1f(
+    renderer.timeUniform,
+    resolveWaveformLoadingShaderTime({
+      nowMs: args.nowMs,
+      reducedMotion: args.reducedMotion,
+      startTimeMs: renderer.startTimeMs,
+    }),
+  );
   gl.uniform3f(renderer.colorUniform, color[0], color[1], color[2]);
   gl.clearColor(0, 0, 0, 0);
   gl.clear(gl.COLOR_BUFFER_BIT);

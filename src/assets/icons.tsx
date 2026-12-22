@@ -450,6 +450,59 @@ export const icons = {
       </motion.svg>
     );
   },
+  motion({ size, color, className, ...props }: IconProps) {
+    return (
+      <motion.svg
+        xmlns="http://www.w3.org/2000/svg"
+        width={size || 18}
+        height={size || 18}
+        viewBox="0 0 18 18"
+        className={className}
+        {...props}
+      >
+        <g fill={color || "currentColor"}>
+          <circle cx="11.25" cy="9" r="3.75" />
+          <path
+            d="M7.5 5.25C5.43 5.25 3.75 6.93 3.75 9C3.75 11.07 5.43 12.75 7.5 12.75"
+            fill="none"
+            stroke={color || "currentColor"}
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeOpacity="0.6"
+          />
+          <path
+            d="M5 6.25C3.48 6.8 2.4 7.82 2.4 9C2.4 10.18 3.48 11.2 5 11.75"
+            fill="none"
+            stroke={color || "currentColor"}
+            strokeWidth="1.4"
+            strokeLinecap="round"
+            strokeOpacity="0.35"
+          />
+        </g>
+      </motion.svg>
+    );
+  },
+  motionOff({ size, color, className, ...props }: IconProps) {
+    return (
+      <motion.svg
+        xmlns="http://www.w3.org/2000/svg"
+        width={size || 18}
+        height={size || 18}
+        viewBox="0 0 18 18"
+        className={className}
+        {...props}
+      >
+        <g fill={color || "currentColor"}>
+          <circle cx="9" cy="9" r="3.75" fillOpacity="0.45" />
+          <path
+            fillRule="evenodd"
+            clipRule="evenodd"
+            d="M15.5303 2.46967C15.8232 2.76256 15.8232 3.23744 15.5303 3.53033L3.53033 15.5303C3.23744 15.8232 2.76256 15.8232 2.46967 15.5303C2.17678 15.2374 2.17678 14.7626 2.46967 14.4697L14.4697 2.46967C14.7626 2.17678 15.2374 2.17678 15.5303 2.46967Z"
+          />
+        </g>
+      </motion.svg>
+    );
+  },
   /**
    *
    * @preview ![img](data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxOCIgaGVpZ2h0PSIxOCIgdmlld0JveD0iMCAwIDE4IDE4Ij48cmVjdCB3aWR0aD0iMTAwJSIgaGVpZ2h0PSIxMDAlIiBmaWxsPSJ3aGl0ZSIvPjx0aXRsZT54bWFyazwvdGl0bGU+PGcgZmlsbD0ibm9uZSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIiBzdHJva2Utd2lkdGg9IjEuNSIgc3Ryb2tlPSIjMjEyMTIxIj48cGF0aCBkPSJNMTQgNEw0IDE0Ij48L3BhdGg+PHBhdGggZD0iTTQgNEwxNCAxNCI+PC9wYXRoPjwvZz48L3N2Zz4=)

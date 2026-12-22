@@ -32,11 +32,6 @@ use appdb::Store;
 use appdb::error::{DBError, classify_db_error};
 use appdb::model::meta::ModelMeta;
 use appdb::repository::Repo;
-use axum::extract::State;
-use axum::http::{HeaderValue, Method, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use rand::RngExt;
 use serde::de::DeserializeOwned;
@@ -44,26 +39,22 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use surrealdb::types::RecordId;
 use surrealdb_types::SurrealValue;
 use tauri::AppHandle;
-use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::task;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
-use tower_http::cors::{Any, CorsLayer};
 
 const REMOTE_SHARE_LOG_TARGET: &str = "remote_share";
 const REMOTE_SHARE_SETTINGS_RECORD_KEY: &str = "singleton";
 const REMOTE_PAIRING_CODE_MAX_LEN: usize = 8;
 const REMOTE_PAIRING_CODE_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-const REMOTE_SHARE_PORT: u16 = 48_231;
 const REMOTE_CANDIDATE_WINDOW_LIMIT: usize = 96;
 const REMOTE_PREFETCH_MIN_FUTURE_TRACKS: usize = 1;
 const REMOTE_PREFETCH_MAX_FUTURE_TRACKS: usize = 3;
@@ -192,16 +183,6 @@ struct RemoteBootstrapResponse {
     timeline: RemoteTimeline,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RemoteHealthResponse {
-    service: &'static str,
-    status: &'static str,
-    code: String,
-    enabled: bool,
-    remote_page: &'static str,
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RemoteSessionView {
@@ -304,17 +285,6 @@ pub async fn initialize_runtime(app: AppHandle) -> Result<()> {
         first_slot_mirror.refresh_all();
     }
 
-    let gateway_runtime = Arc::clone(&runtime);
-    tauri::async_runtime::spawn(async move {
-        if let Err(error) = serve_remote_share_gateway(gateway_runtime).await {
-            log::error!(
-                target: REMOTE_SHARE_LOG_TARGET,
-                "remote_share_gateway_failed error=\"{}\"",
-                error
-            );
-        }
-    });
-
     tauri::async_runtime::spawn(run_remote_relay_host(runtime));
     Ok(())
 }
@@ -343,48 +313,6 @@ fn install_remote_tls_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-async fn serve_remote_share_gateway(runtime: Arc<RemoteShareRuntime>) -> Result<()> {
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), REMOTE_SHARE_PORT);
-    let app = Router::new()
-        .route("/", get(remote_share_health))
-        .route("/api/bootstrap", get(bootstrap_remote_share))
-        .route("/api/session/start", post(start_remote_session))
-        .route("/api/session/stop", post(stop_remote_session))
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods([Method::GET, Method::POST])
-                .allow_headers(Any),
-        )
-        .with_state(Arc::clone(&runtime));
-    let listener = TcpListener::bind(addr).await?;
-    log::info!(
-        target: REMOTE_SHARE_LOG_TARGET,
-        "remote_share_gateway_started addr=\"{}\" code_len={}",
-        addr,
-        runtime
-            .status()
-            .map_err(|error| anyhow!(error.message))?
-            .code
-            .len()
-    );
-    axum::serve(listener, app).await?;
-    Ok(())
-}
-
-async fn remote_share_health(
-    State(runtime): State<Arc<RemoteShareRuntime>>,
-) -> RemoteResult<Json<RemoteHealthResponse>> {
-    let status = runtime.status()?;
-    Ok(Json(RemoteHealthResponse {
-        service: "slisic_remote_share",
-        status: "ok",
-        code: status.code,
-        enabled: status.enabled,
-        remote_page: "http://127.0.0.1:4177/remote",
-    }))
-}
-
 #[tauri::command]
 #[specta::specta]
 pub fn get_remote_share_status() -> std::result::Result<RemoteShareStatus, String> {
@@ -409,36 +337,6 @@ pub async fn set_remote_share_code(code: String) -> std::result::Result<RemoteSh
         .set_code(code)
         .await
         .map_err(|error| error.message)
-}
-
-async fn bootstrap_remote_share(
-    State(runtime): State<Arc<RemoteShareRuntime>>,
-) -> RemoteResult<Json<RemoteBootstrapResponse>> {
-    Ok(Json(
-        runtime.handle_bootstrap(DEFAULT_REMOTE_CLIENT_ID).await?,
-    ))
-}
-
-async fn start_remote_session(
-    State(runtime): State<Arc<RemoteShareRuntime>>,
-    Json(request): Json<RemoteStartRequest>,
-) -> RemoteResult<Json<RemotePlaybackResponse>> {
-    Ok(Json(
-        runtime
-            .handle_start(DEFAULT_REMOTE_CLIENT_ID, request)
-            .await?,
-    ))
-}
-
-async fn stop_remote_session(
-    State(runtime): State<Arc<RemoteShareRuntime>>,
-    Json(request): Json<RemoteSessionCommandRequest>,
-) -> RemoteResult<Json<RemotePlaybackResponse>> {
-    Ok(Json(
-        runtime
-            .handle_stop(DEFAULT_REMOTE_CLIENT_ID, request)
-            .await?,
-    ))
 }
 
 impl RemoteShareRuntime {
@@ -540,35 +438,30 @@ fn escape_remote_log_value(value: &str) -> String {
 
 #[derive(Debug)]
 struct RemoteShareError {
-    status: StatusCode,
     message: String,
 }
 
 impl RemoteShareError {
     fn unauthorized(message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::UNAUTHORIZED,
             message: message.into(),
         }
     }
 
     fn not_found(message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::NOT_FOUND,
             message: message.into(),
         }
     }
 
     fn unavailable(message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
             message: message.into(),
         }
     }
 
     fn internal(message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
             message: message.into(),
         }
     }
@@ -583,21 +476,6 @@ impl From<anyhow::Error> for RemoteShareError {
 impl From<surrealdb::Error> for RemoteShareError {
     fn from(error: surrealdb::Error) -> Self {
         Self::internal(error.to_string())
-    }
-}
-
-impl IntoResponse for RemoteShareError {
-    fn into_response(self) -> Response {
-        let body = Json(serde_json::json!({
-            "error": self.message,
-        }));
-        let mut response = body.into_response();
-        *response.status_mut() = self.status;
-        response.headers_mut().insert(
-            "cache-control",
-            HeaderValue::from_static("no-store, max-age=0"),
-        );
-        response
     }
 }
 

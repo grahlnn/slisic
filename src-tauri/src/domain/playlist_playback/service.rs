@@ -2,6 +2,7 @@
 use super::model::{
     ExcludeCurrentMusicAndSkipResult, PlayPlaylistSession, PlayPlaylistSessionStatus,
 };
+#[cfg(test)]
 use crate::domain::downloads::model::DownloadTask;
 #[cfg(not(test))]
 use crate::domain::downloads::repo as download_repo;
@@ -3085,12 +3086,10 @@ fn escape_log_value(value: &str) -> String {
 async fn playlist_selection_has_active_downloads(
     selection: &PlaylistPlaybackSelection,
 ) -> Result<bool> {
-    Ok(playlist_selection_has_relevant_active_downloads(
-        selection,
-        &download_repo::list_tasks().await?,
-    ))
+    download_repo::has_active_tasks_for_urls(&selection.download_scopes).await
 }
 
+#[cfg(test)]
 pub(crate) fn playlist_selection_has_relevant_active_downloads(
     selection: &PlaylistPlaybackSelection,
     download_tasks: &[DownloadTask],

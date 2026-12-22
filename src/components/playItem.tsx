@@ -1,9 +1,14 @@
 import {
+  useCallback,
   useLayoutEffect,
   useRef,
   useState,
+  type FocusEvent,
+  type KeyboardEvent,
+  type KeyboardEventHandler,
   type MouseEvent,
   type MouseEventHandler,
+  type PointerEventHandler,
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
@@ -17,12 +22,23 @@ import {
   useCollectionTitleColor,
 } from "./collectionTitle";
 import { resolvePlayItemFrameProjection } from "./playItem.motion";
+import {
+  focusFirstInPortalOverlay,
+  handlePortalOverlayTabKeyDown,
+  isTargetWithinElements,
+  resolvePortalFocusBlurDisposition,
+} from "./portalFocus";
 import { Torph, type TorphStage } from "@grahlnn/comps";
 import { icons } from "@/src/assets/icons";
 import { useWindowPointerPresence } from "./windowPointerPresence";
 
-type PlayItemBaseProps = Omit<HTMLMotionProps<"div">, "children"> & {
+type PlayItemBaseProps = Omit<
+  HTMLMotionProps<"div">,
+  "children" | "onClick" | "onKeyDown" | "onPointerDown"
+> & {
   text: string;
+  ariaKeyShortcuts?: string;
+  buttonTabIndex?: number;
   layoutId?: string;
   tone?: CollectionTitleTone;
   handoffTone?: CollectionTitleTone | null;
@@ -31,6 +47,9 @@ type PlayItemBaseProps = Omit<HTMLMotionProps<"div">, "children"> & {
   isLiked?: boolean;
   playbackIconWidthText?: string;
   isPlaybackPreparing?: boolean;
+  onClick?: MouseEventHandler<HTMLButtonElement>;
+  onKeyDown?: KeyboardEventHandler<HTMLButtonElement>;
+  onPointerDown?: PointerEventHandler<HTMLButtonElement>;
   onExcludeCurrentMusic?: () => void;
   onToggleLike?: (liked: boolean) => void;
   onOpenSpectrum?: () => void;
@@ -48,12 +67,15 @@ type PlayItemFrameProps = Omit<HTMLMotionProps<"div">, "children"> & {
 
 type PlayItemTextProps = Pick<
   PlayItemBaseProps,
+  | "ariaKeyShortcuts"
+  | "buttonTabIndex"
   | "handoffTone"
   | "isLiked"
   | "isPlaybackPreparing"
   | "layoutId"
   | "onClick"
   | "onExcludeCurrentMusic"
+  | "onKeyDown"
   | "onOpenSpectrum"
   | "onOpenSpectrumPointerDown"
   | "onPointerDown"
@@ -116,7 +138,7 @@ function usePlayItemColorHandoff(args: {
     handoffColor,
     handoffTone: args.handoffTone,
   });
-  const [scope, animate] = useAnimate<HTMLDivElement>();
+  const [scope, animate] = useAnimate<HTMLButtonElement>();
 
   useLayoutEffect(() => {
     const node = scope.current;
@@ -253,6 +275,7 @@ function arePlaybackIconLayerBoxesEqual(
 export function shouldShowPlaybackIconLayer(args: {
   hasLayerBox: boolean;
   isDismissed?: boolean;
+  isKeyboardFocusActive?: boolean;
   isPlaybackPreparing?: boolean;
   isWindowPointerInside: boolean;
   showPlaybackIcons: boolean;
@@ -263,7 +286,7 @@ export function shouldShowPlaybackIconLayer(args: {
     !args.isPlaybackPreparing &&
     args.showPlaybackIcons &&
     args.hasLayerBox &&
-    args.isWindowPointerInside &&
+    (args.isWindowPointerInside || Boolean(args.isKeyboardFocusActive)) &&
     args.torphStage !== "prepare"
   );
 }
@@ -331,7 +354,8 @@ function PlayItemFn({
       aria-label={label}
       disabled={!isInteractive}
       className={cn(
-        "inline-flex items-center justify-center border-0 bg-transparent p-2 text-current",
+        "inline-flex items-center justify-center rounded-md border-0 bg-transparent p-2 text-current",
+        "focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
         isInteractive ? "cursor-pointer" : "cursor-default",
       )}
       style={activeResolvedColor ? { color: activeResolvedColor } : undefined}
@@ -376,11 +400,14 @@ function PlayItemFn({
 }
 
 function PlayItemText({
+  ariaKeyShortcuts,
+  buttonTabIndex,
   handoffTone = null,
   isLiked = false,
   isPlaybackPreparing = false,
   onClick,
   onExcludeCurrentMusic,
+  onKeyDown,
   onOpenSpectrum,
   onOpenSpectrumPointerDown,
   onPointerDown,
@@ -397,9 +424,13 @@ function PlayItemText({
     PlaybackIconLayerBox | undefined
   >();
   const [isPlaybackIconLayerDismissed, setPlaybackIconLayerDismissed] = useState(false);
+  const [isKeyboardFocusActive, setIsKeyboardFocusActive] = useState(false);
   const [torphStage, setTorphStage] = useState<TorphStage>("idle");
   const portalHost = typeof document === "undefined" ? null : document.body;
   const latestMeasuredTextWidthRef = useRef<number | undefined>(undefined);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const blurCheckFrameRef = useRef<number | null>(null);
+  const suppressDismissResetOnFocusRef = useRef(false);
   const scope = usePlayItemColorHandoff({
     tone,
     handoffTone,
@@ -409,6 +440,7 @@ function PlayItemText({
   );
   const shouldRenderPlaybackIconLayer = shouldShowPlaybackIconLayer({
     hasLayerBox: playbackIconLayerBox !== undefined,
+    isKeyboardFocusActive,
     isWindowPointerInside,
     showPlaybackIcons,
     torphStage,
@@ -417,9 +449,102 @@ function PlayItemText({
   });
   const textMetricClassName = resolvePlayItemTextMetricClassName(textClassName);
 
-  const dismissPlaybackIconLayer = () => {
+  const clearPendingBlurCheck = useCallback(() => {
+    const ownerWindow = scope.current?.ownerDocument.defaultView;
+    if (!ownerWindow || blurCheckFrameRef.current === null) {
+      blurCheckFrameRef.current = null;
+      return;
+    }
+
+    ownerWindow.cancelAnimationFrame(blurCheckFrameRef.current);
+    blurCheckFrameRef.current = null;
+  }, [scope]);
+
+  const dismissPlaybackIconLayer = useCallback(() => {
     setPlaybackIconLayerDismissed(true);
-  };
+  }, []);
+
+  const handleEscapeDismiss = useCallback(
+    (event: KeyboardEvent<HTMLElement>) => {
+      if (event.key !== "Escape" || !shouldRenderPlaybackIconLayer) {
+        return false;
+      }
+
+      event.preventDefault();
+      event.stopPropagation();
+      setPlaybackIconLayerDismissed(true);
+
+      const trigger = scope.current;
+      if (trigger && trigger.ownerDocument.activeElement !== trigger) {
+        suppressDismissResetOnFocusRef.current = true;
+        trigger.focus();
+      }
+
+      return true;
+    },
+    [scope, shouldRenderPlaybackIconLayer],
+  );
+
+  const handleFocusIn = useCallback(() => {
+    clearPendingBlurCheck();
+    setIsKeyboardFocusActive(true);
+    if (suppressDismissResetOnFocusRef.current) {
+      suppressDismissResetOnFocusRef.current = false;
+      return;
+    }
+
+    setPlaybackIconLayerDismissed(false);
+  }, [clearPendingBlurCheck]);
+
+  const handleFocusBlur = useCallback(
+    (event: FocusEvent<HTMLElement>) => {
+      const containers = [scope.current, toolbarRef.current];
+      const disposition = resolvePortalFocusBlurDisposition({
+        relatedTarget: event.relatedTarget,
+        containers,
+      });
+
+      if (disposition === "stay") {
+        return;
+      }
+
+      if (disposition === "leave") {
+        clearPendingBlurCheck();
+        setIsKeyboardFocusActive(false);
+        return;
+      }
+
+      clearPendingBlurCheck();
+      const ownerDocument = scope.current?.ownerDocument ?? event.currentTarget.ownerDocument;
+      const ownerWindow = ownerDocument.defaultView;
+      if (!ownerWindow) {
+        if (!isTargetWithinElements(ownerDocument.activeElement, containers)) {
+          setIsKeyboardFocusActive(false);
+        }
+        return;
+      }
+
+      blurCheckFrameRef.current = ownerWindow.requestAnimationFrame(() => {
+        blurCheckFrameRef.current = null;
+        if (
+          !isTargetWithinElements(ownerDocument.activeElement, [
+            scope.current,
+            toolbarRef.current,
+          ])
+        ) {
+          setIsKeyboardFocusActive(false);
+        }
+      });
+    },
+    [clearPendingBlurCheck, scope],
+  );
+
+  useLayoutEffect(
+    () => () => {
+      clearPendingBlurCheck();
+    },
+    [clearPendingBlurCheck],
+  );
 
   const handleOpenSpectrum = () => {
     dismissPlaybackIconLayer();
@@ -520,11 +645,38 @@ function PlayItemText({
 
   return (
     <>
-      <div
+      <button
+        type="button"
         ref={scope}
-        className={cn("relative inline-flex", textMetricClassName)}
+        aria-label={text}
+        aria-keyshortcuts={ariaKeyShortcuts}
+        tabIndex={buttonTabIndex}
+        className={cn(
+          "relative inline-flex appearance-none border-0 bg-transparent p-0 text-left text-current",
+          "cursor-pointer rounded-sm focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring",
+          textMetricClassName,
+        )}
         onClick={onClick}
         onPointerDown={onPointerDown}
+        onFocus={handleFocusIn}
+        onBlur={handleFocusBlur}
+        onKeyDown={(event) => {
+          if (handleEscapeDismiss(event)) {
+            return;
+          }
+
+          if (
+            event.key === "Tab" &&
+            !event.shiftKey &&
+            shouldRenderPlaybackIconLayer &&
+            focusFirstInPortalOverlay(toolbarRef.current)
+          ) {
+            event.preventDefault();
+            return;
+          }
+
+          onKeyDown?.(event);
+        }}
       >
         <Torph
           className={textMetricClassName}
@@ -535,13 +687,14 @@ function PlayItemText({
             onTorphStageChange?.(stage);
           }}
         />
-      </div>
+      </button>
 
       {portalHost &&
         createPortal(
           <AnimatePresence>
             {shouldRenderPlaybackIconLayer && playbackIconLayerBox && (
               <motion.div
+                ref={toolbarRef}
                 aria-label="Playback actions"
                 role="toolbar"
                 className="fixed z-10 flex max-w-[100vw] items-center justify-center"
@@ -554,6 +707,19 @@ function PlayItemText({
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 transition={{ duration: 0.3, ease: "easeOut" }}
+                onFocus={handleFocusIn}
+                onBlur={handleFocusBlur}
+                onKeyDown={(event) => {
+                  if (handleEscapeDismiss(event)) {
+                    return;
+                  }
+
+                  handlePortalOverlayTabKeyDown({
+                    event: event.nativeEvent,
+                    anchor: scope.current,
+                    overlay: toolbarRef.current,
+                  });
+                }}
                 onClick={(event) => {
                   event.stopPropagation();
                 }}
@@ -595,10 +761,13 @@ function PlayItemText({
 }
 
 export function PlayItem({
+  ariaKeyShortcuts,
+  buttonTabIndex,
   className,
   onClick,
   onContextMenu,
   onExcludeCurrentMusic,
+  onKeyDown,
   onOpenSpectrum,
   onOpenSpectrumPointerDown,
   onPointerDown,
@@ -626,11 +795,14 @@ export function PlayItem({
       {...domProps}
     >
       <PlayItemText
+        ariaKeyShortcuts={ariaKeyShortcuts}
+        buttonTabIndex={buttonTabIndex}
         handoffTone={handoffTone}
         isLiked={isLiked}
         isPlaybackPreparing={isPlaybackPreparing}
         onClick={onClick}
         onExcludeCurrentMusic={onExcludeCurrentMusic}
+        onKeyDown={onKeyDown}
         onOpenSpectrum={onOpenSpectrum}
         onOpenSpectrumPointerDown={onOpenSpectrumPointerDown}
         onPointerDown={onPointerDown}

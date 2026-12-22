@@ -79,7 +79,6 @@ pub fn run() {
             utils::window::discard_prewarm_window,
             utils::window::record_renderer_bootstrap_ready,
             utils::window::create_window,
-            utils::sidecar::run_bun_hello_sidecar,
             domain::meta::get_meta_info,
             domain::meta::save_meta_info,
             domain::playlists::check_list,
@@ -181,7 +180,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_os::init())
-        .plugin(tauri_plugin_shell::init())
         .on_window_event(|window, event| {
             let label = window.label().to_string();
             let app = window.app_handle();
@@ -214,7 +212,12 @@ pub fn run() {
             block_in_place(|| {
                 block_on(async move {
                     let local_data_dir = handle.path().app_local_data_dir()?;
-                    std::fs::create_dir_all(&local_data_dir)?;
+                    utils::file::ensure_owner_only_dir(&local_data_dir)?;
+                    let credentials_dir = local_data_dir.join("credentials");
+                    utils::file::harden_existing_owner_only_dir(&credentials_dir)?;
+                    utils::file::harden_existing_owner_only_file(
+                        &credentials_dir.join("youtube.cookies.txt"),
+                    )?;
                     let db_path = local_data_dir.join(utils::core::APP_DB_FILE_NAME);
                     let database_existed_before_startup = db_path.exists();
                     log::info!(
@@ -224,9 +227,10 @@ pub fn run() {
                     );
                     let db_options = InitDbOptions::local_app().changefeed_gc_interval(None);
                     init_db_with_options(db_path, db_options).await?;
+                    domain::playlists::repo::initialize_collection_graph_on_startup().await?;
                     let database_has_authoritative_state =
                         domain::playlists::repo::has_collections().await?
-                            || !domain::downloads::repo::list_tasks().await?.is_empty();
+                            || domain::downloads::repo::has_tasks().await?;
                     if !database_existed_before_startup || !database_has_authoritative_state {
                         match utils::core::cleanup_derived_state_for_blank_database(
                             &local_data_dir,

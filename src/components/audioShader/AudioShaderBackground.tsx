@@ -14,6 +14,7 @@ import { acquireAudioVisualizationEventListener } from "@/src/flow/audioVisualiz
 import { resolveAudioVisualizationLiveFrame } from "@/src/flow/audioVisualization/reactivity";
 import { useAudioVisualizationSnapshot } from "@/src/flow/audioVisualization/store";
 import { usePrefersDarkColorScheme } from "@/src/components/colorScheme";
+import { useMotionPreference } from "@/src/components/motionPreference";
 import { recordTrace } from "@/src/debug/trace";
 import vertexShaderSource from "../../shaders/audio-visualizer/vertex.glsl";
 import fragmentShaderSource from "../../shaders/audio-visualizer/meshGradient.fragment.glsl";
@@ -174,15 +175,14 @@ class AudioShaderRenderer {
     canvas: HTMLCanvasElement,
     private readonly readFrame: () => AudioShaderRenderFrame,
     private readonly readTheme: () => AudioShaderTheme,
+    private readonly readReducedMotion: () => boolean,
   ) {
     this.canvas = canvas;
     this.initialize();
   }
 
   destroy() {
-    if (this.animationFrameId !== null) {
-      window.cancelAnimationFrame(this.animationFrameId);
-    }
+    this.cancelScheduledFrame();
     this.resizeObserver?.disconnect();
 
     if (this.gl && this.positionBuffer) {
@@ -204,8 +204,42 @@ class AudioShaderRenderer {
       return;
     }
 
+    if (this.readReducedMotion()) {
+      this.cancelScheduledFrame();
+      this.drawFrame(false);
+      return;
+    }
+
     if (this.animationFrameId === null) {
       this.animationFrameId = window.requestAnimationFrame(this.render);
+    }
+  }
+
+  syncMotionPreference(reducedMotion: boolean) {
+    if (reducedMotion) {
+      this.cancelScheduledFrame();
+      this.drawFrame(false);
+      return;
+    }
+
+    this.smoothedFrame = null;
+    this.wake();
+  }
+
+  renderStaticFrame() {
+    if (!this.readReducedMotion()) {
+      this.wake();
+      return;
+    }
+
+    this.cancelScheduledFrame();
+    this.drawFrame(false);
+  }
+
+  private cancelScheduledFrame() {
+    if (this.animationFrameId !== null) {
+      window.cancelAnimationFrame(this.animationFrameId);
+      this.animationFrameId = null;
     }
   }
 
@@ -259,7 +293,12 @@ class AudioShaderRenderer {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
-    this.resizeObserver = new ResizeObserver(() => this.resize());
+    this.resizeObserver = new ResizeObserver(() => {
+      this.resize();
+      if (this.readReducedMotion()) {
+        this.drawFrame(false);
+      }
+    });
     this.resizeObserver.observe(this.canvas);
     this.resize();
     this.wake();
@@ -285,15 +324,14 @@ class AudioShaderRenderer {
   }
 
   private scheduleNextDraw() {
-    if (document.visibilityState !== "visible") {
+    if (document.visibilityState !== "visible" || this.readReducedMotion()) {
       return;
     }
 
     this.animationFrameId = window.requestAnimationFrame(this.render);
   }
 
-  private render = () => {
-    this.animationFrameId = null;
+  private drawFrame(advanceMotion: boolean) {
     if (!this.gl || !this.program || !this.uniforms || document.visibilityState !== "visible") {
       return;
     }
@@ -302,19 +340,24 @@ class AudioShaderRenderer {
     const previousTimeMs = this.smoothedFrame ? this.smoothedFrame.timeSeconds * 1_000 : null;
     const deltaMs =
       previousTimeMs === null ? 16 : Math.max(0, targetFrame.timeSeconds * 1_000 - previousTimeMs);
-    const frame = resolveSmoothedAudioShaderRenderFrame({
-      current: this.smoothedFrame,
-      deltaMs,
-      target: targetFrame,
-    });
-    this.smoothedFrame = frame;
+    const frame = advanceMotion
+      ? resolveSmoothedAudioShaderRenderFrame({
+          current: this.smoothedFrame,
+          deltaMs,
+          target: targetFrame,
+        })
+      : (this.smoothedFrame ?? targetFrame);
+    if (advanceMotion) {
+      this.smoothedFrame = frame;
+    }
     const palette = resolveAudioShaderPalette(this.readTheme());
-    const phaseSpeed = resolveAudioShaderPhaseSpeed(frame);
+    const phaseSpeed = advanceMotion ? resolveAudioShaderPhaseSpeed(frame) : 0;
 
     this.resize();
     this.gl.useProgram(this.program);
-    this.motionPhase +=
-      (resolveAudioShaderPhaseDeltaMs(deltaMs) / 1_000) * phaseSpeed;
+    if (advanceMotion) {
+      this.motionPhase += (resolveAudioShaderPhaseDeltaMs(deltaMs) / 1_000) * phaseSpeed;
+    }
     this.gl.uniform1f(this.uniforms.phase, this.motionPhase);
     for (const [key] of AUDIO_SHADER_GESTURE_UNIFORMS) {
       const uniform = this.uniforms.gestures[key];
@@ -335,29 +378,39 @@ class AudioShaderRenderer {
     this.gl.clearColor(0, 0, 0, 0);
     this.gl.clear(this.gl.COLOR_BUFFER_BIT);
     this.gl.drawArrays(this.gl.TRIANGLES, 0, 6);
-    const nowMs = performance.now();
-    if (nowMs - this.lastRenderTraceAtMs >= 1_000) {
-      this.lastRenderTraceAtMs = nowMs;
-      recordTrace("player-audio-visualizer-shader-render-frame", {
-        accentGesture: frame.accentGesture,
-        bendGesture: frame.bendGesture,
-        brightTransient: frame.brightTransient,
-        canonicalMusicId: frame.canonicalMusicId,
-        densityPulse: frame.densityPulse,
-        flowGesture: frame.flowGesture,
-        focusGesture: frame.focusGesture,
-        instantEnergy: frame.instantEnergy,
-        phase: this.motionPhase,
-        phaseSpeed,
-        reactiveAudioActive: frame.reactiveAudioActive,
-        sizePulse: frame.sizePulse,
-        speedPulse: frame.speedPulse,
-        theme: this.readTheme(),
-        timeSeconds: frame.timeSeconds,
-        travelGesture: frame.travelGesture,
-      });
+    if (advanceMotion) {
+      const nowMs = performance.now();
+      if (nowMs - this.lastRenderTraceAtMs >= 1_000) {
+        this.lastRenderTraceAtMs = nowMs;
+        recordTrace("player-audio-visualizer-shader-render-frame", {
+          accentGesture: frame.accentGesture,
+          bendGesture: frame.bendGesture,
+          brightTransient: frame.brightTransient,
+          canonicalMusicId: frame.canonicalMusicId,
+          densityPulse: frame.densityPulse,
+          flowGesture: frame.flowGesture,
+          focusGesture: frame.focusGesture,
+          instantEnergy: frame.instantEnergy,
+          phase: this.motionPhase,
+          phaseSpeed,
+          reactiveAudioActive: frame.reactiveAudioActive,
+          sizePulse: frame.sizePulse,
+          speedPulse: frame.speedPulse,
+          theme: this.readTheme(),
+          timeSeconds: frame.timeSeconds,
+          travelGesture: frame.travelGesture,
+        });
+      }
+    }
+  }
+
+  private render = () => {
+    this.animationFrameId = null;
+    if (this.readReducedMotion()) {
+      return;
     }
 
+    this.drawFrame(true);
     this.scheduleNextDraw();
   };
 }
@@ -370,6 +423,8 @@ export function AudioShaderBackground({
   const snapshot = useAudioVisualizationSnapshot();
   const snapshotRef = useRef(snapshot);
   const prefersDarkColorScheme = usePrefersDarkColorScheme();
+  const { reducedMotion } = useMotionPreference();
+  const reducedMotionRef = useRef(reducedMotion);
   const theme = prefersDarkColorScheme ? "dark" : "light";
   const themeRef = useRef<AudioShaderTheme>(theme);
   const styleRef = useRef<AudioShaderStyle>(style);
@@ -401,6 +456,7 @@ export function AudioShaderBackground({
         });
       },
       () => themeRef.current,
+      () => reducedMotionRef.current,
     );
     rendererRef.current = renderer;
 
@@ -417,8 +473,20 @@ export function AudioShaderBackground({
   }, []);
 
   useEffect(() => {
+    reducedMotionRef.current = reducedMotion;
+    rendererRef.current?.syncMotionPreference(reducedMotion);
+  }, [reducedMotion]);
+
+  useEffect(() => {
+    rendererRef.current?.renderStaticFrame();
+  }, [theme]);
+
+  useEffect(() => {
+    if (reducedMotion) {
+      return;
+    }
     rendererRef.current?.wake();
-  }, [snapshot.frame?.received_at_ms, snapshot.frame?.instant_energy, theme]);
+  }, [reducedMotion, snapshot.frame?.received_at_ms, snapshot.frame?.instant_energy]);
 
   return (
     <div
@@ -427,6 +495,7 @@ export function AudioShaderBackground({
       data-audio-shader-background
       data-audio-shader-style={styleRef.current}
       data-audio-shader-theme={theme}
+      data-reduced-motion={reducedMotion ? "true" : "false"}
     >
       <canvas ref={canvasRef} className="h-full w-full" />
     </div>

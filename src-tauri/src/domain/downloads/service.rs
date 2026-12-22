@@ -820,11 +820,7 @@ pub async fn submit_youtube_cookies_and_resume_download_task(
     path: PathBuf,
 ) -> Result<DownloadTask> {
     let normalized = normalize_youtube_cookies_text(&cookies)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    std::fs::write(&path, normalized)
+    crate::utils::file::write_owner_only_file(&path, normalized)
         .with_context(|| format!("failed to write YouTube cookies to {}", path.display()))?;
 
     let resumed = resume_all_youtube_credential_blocked_tasks().await?;
@@ -841,7 +837,7 @@ pub async fn submit_youtube_cookies_and_resume_download_task(
 }
 
 async fn resume_all_youtube_credential_blocked_tasks() -> Result<Vec<DownloadTask>> {
-    let tasks = repo::list_tasks().await?;
+    let tasks = repo::list_tasks_by_statuses(&[DownloadTaskStatus::AwaitingCredentials]).await?;
     let mut resumed = Vec::new();
 
     for task in tasks {
@@ -3983,7 +3979,14 @@ fn spawn_recovery(app: AppHandle) {
 
 #[cfg(not(test))]
 pub(crate) async fn recover_incomplete_download_tasks() -> Result<usize> {
-    let tasks = repo::list_tasks().await?;
+    let tasks = repo::list_tasks_by_statuses(&[
+        DownloadTaskStatus::Queued,
+        DownloadTaskStatus::Resolving,
+        DownloadTaskStatus::Downloading,
+        DownloadTaskStatus::Persisting,
+        DownloadTaskStatus::Interrupted,
+    ])
+    .await?;
     let mut recovered = 0_usize;
 
     for mut task in tasks {
@@ -4034,9 +4037,24 @@ fn spawn_auto_update_loop(app: AppHandle) {
 #[cfg(not(test))]
 async fn run_auto_update_cycle() -> Result<()> {
     let collection_urls = collection_import::list_auto_update_collection_urls().await?;
-    let collection_spacing = auto_update_spacing(collection_urls.len());
+    let mut valid_urls = Vec::with_capacity(collection_urls.len());
+    for collection_url in collection_urls {
+        match parse_download_url(&collection_url) {
+            Ok(validated) => valid_urls.push(validated),
+            Err(error) => {
+                log::warn!(
+                    target: "downloads",
+                    "auto_update_skipped_invalid_url url=\"{}\" error=\"{}\"",
+                    collection_url,
+                    error
+                );
+            }
+        }
+    }
+
+    let collection_spacing = auto_update_spacing(valid_urls.len());
     let mut errors = Vec::new();
-    for (index, collection_url) in collection_urls.into_iter().enumerate() {
+    for (index, collection_url) in valid_urls.into_iter().enumerate() {
         if index > 0 && !collection_spacing.is_zero() {
             tokio::time::sleep(collection_spacing).await;
         }

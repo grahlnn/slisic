@@ -1345,3 +1345,85 @@ fn write_manifest_fixture(
     std::fs::write(collection_root.join(".slisic.collection.toml"), text)?;
     Ok(())
 }
+
+#[test]
+fn manifest_import_rejects_non_http_or_flag_url_when_enable_updates_is_true() {
+    let local_audio_files = vec![LocalAudioFile {
+        absolute_path: PathBuf::from("C:/library/collection/track.m4a"),
+        relative_path: "track.m4a".to_string(),
+        duration_ms: 60_000,
+    }];
+
+    for invalid_url in ["--version", "--exec=whoami", "file:///etc/passwd", ""] {
+        let mut collection = manifest_collection();
+        collection.url = invalid_url.to_string();
+        collection.enable_updates = Some(true);
+
+        let manifest = CollectionManifest {
+            version: 1,
+            collection,
+            groups: vec![],
+            musics: vec![],
+        };
+
+        let result = collection_from_manifest(
+            "D:/Music/collection".to_string(),
+            manifest,
+            &local_audio_files,
+        );
+        assert!(
+            result.is_err(),
+            "expected invalid manifest url `{invalid_url}` with enable_updates=true to be rejected"
+        );
+    }
+}
+
+#[test]
+fn manifest_import_allows_valid_http_url_with_enable_updates_and_local_sentinel_without_updates() {
+    let local_audio_files = vec![LocalAudioFile {
+        absolute_path: PathBuf::from("C:/library/collection/track.m4a"),
+        relative_path: "track.m4a".to_string(),
+        duration_ms: 60_000,
+    }];
+
+    let mut remote_collection = manifest_collection();
+    remote_collection.url = "https://www.youtube.com/playlist?list=PLvalid".to_string();
+    remote_collection.enable_updates = Some(true);
+    let remote = collection_from_manifest(
+        "D:/Music/collection".to_string(),
+        CollectionManifest {
+            version: 1,
+            collection: remote_collection,
+            groups: vec![],
+            musics: vec![],
+        },
+        &local_audio_files,
+    )
+    .expect("valid https manifest with enable_updates=true should import");
+    assert_eq!(remote.enable_updates, Some(true));
+
+    for (local_url, enable_updates) in [
+        ("local://my-folder", None),
+        ("local://my-folder", Some(false)),
+        ("", None),
+        ("", Some(false)),
+    ] {
+        let mut local_collection = manifest_collection();
+        local_collection.url = local_url.to_string();
+        local_collection.enable_updates = enable_updates;
+
+        let imported = collection_from_manifest(
+            "D:/Music/collection".to_string(),
+            CollectionManifest {
+                version: 1,
+                collection: local_collection,
+                groups: vec![],
+                musics: vec![],
+            },
+            &local_audio_files,
+        )
+        .expect("local-only manifest without enable_updates=true should remain importable");
+        assert_eq!(imported.url, local_url);
+        assert_eq!(imported.enable_updates, enable_updates);
+    }
+}

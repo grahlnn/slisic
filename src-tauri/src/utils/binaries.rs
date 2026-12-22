@@ -20,7 +20,15 @@ use tauri::{AppHandle, Manager};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const BIN_DIR_NAME: &str = "bin";
 const GITHUB_API_BASE: &str = "https://api.github.com/repos";
-const GITHUB_RELAY_BASE: &str = "https://xget.r2g2.org/gh";
+const GITHUB_DOWNLOAD_BASE: &str = "https://github.com";
+const MACOS_ARM64_FFMPEG_URL: &str =
+    "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffmpeg.zip";
+const MACOS_ARM64_FFMPEG_SHA256: &str =
+    "1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1";
+const MACOS_X86_64_FFMPEG_URL: &str =
+    "https://ffmpeg.martin-riedl.de/download/macos/amd64/1795212433_9.1/ffmpeg.zip";
+const MACOS_X86_64_FFMPEG_SHA256: &str =
+    "35b3d82cccc2c1d644d49d15f5e57eb913a08ef68f798042c90eecec62c51f1e";
 const UPDATE_INTERVAL: Duration = Duration::from_secs(60 * 60 * 5);
 const ACTIVATION_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const BINARY_HTTP_RETRY_ATTEMPTS: usize = 3;
@@ -41,7 +49,7 @@ pub(crate) enum ManagedBinary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ArchiveKind {
+pub(crate) enum ArchiveKind {
     Raw,
     Zip,
     TarXz,
@@ -54,12 +62,13 @@ pub(crate) enum GitHubReleaseAssetMatcher {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DownloadPlan {
-    install_name: &'static str,
-    checksum_asset_name: Option<String>,
-    download_url: String,
-    checksum_url: Option<String>,
-    archive_kind: ArchiveKind,
+pub(crate) struct DownloadPlan {
+    pub(crate) install_name: &'static str,
+    pub(crate) expected_sha256: Option<String>,
+    pub(crate) checksum_asset_name: Option<String>,
+    pub(crate) download_url: String,
+    pub(crate) checksum_url: Option<String>,
+    pub(crate) archive_kind: ArchiveKind,
 }
 
 pub(crate) struct StagedBinary {
@@ -95,12 +104,16 @@ pub(crate) struct ManagedBinaryForegroundUsageGuard {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct GitHubLatestRelease {
-    assets: Vec<GitHubLatestReleaseAsset>,
+    pub(crate) assets: Vec<GitHubLatestReleaseAsset>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(crate) struct GitHubLatestReleaseAsset {
     pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) digest: Option<String>,
+    #[serde(default)]
+    pub(crate) browser_download_url: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,8 +414,8 @@ fn binary_usage_tracker(kind: ManagedBinary) -> &'static Mutex<BTreeMap<&'static
     }
 }
 
-/// Persist the last remote identity so periodic update checks can stay on the
-/// relay download path instead of depending on GitHub API metadata.
+/// Persist the last remote identity so periodic update checks can detect
+/// upstream asset changes without re-downloading unchanged binaries.
 fn install_binary(
     app: &AppHandle,
     kind: ManagedBinary,
@@ -427,38 +440,53 @@ fn stage_binary_update(
         .path()
         .app_cache_dir()
         .map_err(|error| error.to_string())?;
+    stage_binary_update_in_dir(&cache_dir, kind, plan, client)
+}
+
+pub(crate) fn stage_binary_update_in_dir(
+    cache_dir: &Path,
+    kind: ManagedBinary,
+    plan: &DownloadPlan,
+    client: &Client,
+) -> Result<StagedBinary, String> {
+    let expected_sha256 = checksum_for_plan(client, plan)?;
+
     let stage_dir = cache_dir.join(format!("{}.staged", kind.key()));
     if stage_dir.exists() {
         let _ = fs::remove_dir_all(&stage_dir);
     }
     fs::create_dir_all(&stage_dir).map_err(|error| error.to_string())?;
 
-    let download_path = stage_dir.join(format!("{}.download", kind.key()));
-    let executable_path = stage_dir.join(plan.install_name);
-    let remote = download_to_path(
-        client,
-        &plan.download_url,
-        &download_path,
-        checksum_for_plan(client, plan)?.as_deref(),
-    )?;
+    let result = (|| {
+        let download_path = stage_dir.join(format!("{}.download", kind.key()));
+        let executable_path = stage_dir.join(plan.install_name);
+        let remote =
+            download_to_path(client, &plan.download_url, &download_path, &expected_sha256)?;
 
-    match plan.archive_kind {
-        ArchiveKind::Raw => replace_file(&download_path, &executable_path)?,
-        ArchiveKind::Zip | ArchiveKind::TarXz => {
-            extract_and_place_executable(&download_path, &executable_path, plan.archive_kind)?
+        match plan.archive_kind {
+            ArchiveKind::Raw => replace_file(&download_path, &executable_path)?,
+            ArchiveKind::Zip | ArchiveKind::TarXz => {
+                extract_and_place_executable(&download_path, &executable_path, plan.archive_kind)?
+            }
         }
+
+        make_executable(&executable_path)?;
+        remove_quarantine(&executable_path);
+        let version = read_binary_version(kind, &executable_path)?;
+
+        Ok(StagedBinary {
+            executable_path,
+            remote,
+            stage_dir: stage_dir.clone(),
+            version,
+        })
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&stage_dir);
     }
 
-    make_executable(&executable_path)?;
-    remove_quarantine(&executable_path);
-    let version = read_binary_version(kind, &executable_path)?;
-
-    Ok(StagedBinary {
-        executable_path,
-        remote,
-        stage_dir,
-        version,
-    })
+    result
 }
 
 fn activate_staged_binary_when_idle(
@@ -532,36 +560,67 @@ pub(crate) fn activate_staged_binary(
     Ok(())
 }
 
-fn checksum_for_plan(client: &Client, plan: &DownloadPlan) -> Result<Option<String>, String> {
-    let Some(checksum_url) = &plan.checksum_url else {
-        return Ok(None);
-    };
-    let Some(asset_name) = plan.checksum_asset_name.as_deref() else {
-        return Ok(None);
+pub(crate) fn checksum_for_plan(client: &Client, plan: &DownloadPlan) -> Result<String, String> {
+    let expected_inline = match plan.expected_sha256.as_deref() {
+        Some(raw) => Some(normalize_sha256(raw).ok_or_else(|| {
+            format!(
+                "invalid expected sha256 digest configured for {}",
+                plan.download_url
+            )
+        })?),
+        None => None,
     };
 
-    let response = match send_binary_http_with_retry(|| client.get(checksum_url.as_str())) {
-        Ok(response) => response,
-        Err(error) => {
-            eprintln!(
-                "[binary-maintenance] checksum fetch failed for {}: {}",
-                checksum_url, error
-            );
-            return Ok(None);
-        }
-    };
-    let sums = match response.text() {
-        Ok(sums) => sums,
-        Err(error) => {
+    if let Some(checksum_url) = &plan.checksum_url {
+        let asset_name = plan.checksum_asset_name.as_deref().ok_or_else(|| {
+            format!(
+                "missing checksum asset name for checksum URL {}",
+                checksum_url
+            )
+        })?;
+
+        let response = send_binary_http_with_retry(|| client.get(checksum_url.as_str())).map_err(
+            |error| {
+                eprintln!(
+                    "[binary-maintenance] checksum fetch failed for {}: {}",
+                    checksum_url, error
+                );
+                format!("checksum fetch failed for {}: {}", checksum_url, error)
+            },
+        )?;
+        let sums = response.text().map_err(|error| {
             eprintln!(
                 "[binary-maintenance] checksum body read failed for {}: {}",
                 checksum_url, error
             );
-            return Ok(None);
-        }
-    };
+            format!("checksum body read failed for {}: {}", checksum_url, error)
+        })?;
 
-    Ok(parse_sha256(&sums, asset_name))
+        let parsed = parse_sha256(&sums, asset_name).ok_or_else(|| {
+            format!(
+                "no exact sha256 entry found for {} in {}",
+                asset_name, checksum_url
+            )
+        })?;
+
+        if let Some(inline) = expected_inline {
+            if parsed != inline {
+                return Err(format!(
+                    "checksum mismatch for {}: release digest {} != checksum file {}",
+                    asset_name, inline, parsed
+                ));
+            }
+        }
+
+        return Ok(parsed);
+    }
+
+    expected_inline.ok_or_else(|| {
+        format!(
+            "missing required checksum metadata for {}",
+            plan.download_url
+        )
+    })
 }
 
 fn head_remote_identity(client: &Client, url: &str) -> Result<RemoteIdentity, String> {
@@ -569,12 +628,15 @@ fn head_remote_identity(client: &Client, url: &str) -> Result<RemoteIdentity, St
     Ok(RemoteIdentity::from_headers(response.headers()))
 }
 
-fn download_to_path(
+pub(crate) fn download_to_path(
     client: &Client,
     url: &str,
     dest: &Path,
-    expected_sha256: Option<&str>,
+    expected_sha256: &str,
 ) -> Result<RemoteIdentity, String> {
+    let expected = normalize_sha256(expected_sha256)
+        .ok_or_else(|| format!("invalid expected sha256 digest for {}", url))?;
+
     let mut response = send_binary_http_with_retry(|| client.get(url))?;
     let remote = RemoteIdentity::from_headers(response.headers());
 
@@ -583,18 +645,19 @@ fn download_to_path(
     }
 
     let mut file = fs::File::create(dest).map_err(|error| error.to_string())?;
-    let mut hasher = expected_sha256.map(|_| Sha256::new());
-    copy_response_to_file(&mut response, &mut file, hasher.as_mut())?;
+    let mut hasher = Sha256::new();
+    if let Err(error) = copy_response_to_file(&mut response, &mut file, &mut hasher) {
+        let _ = fs::remove_file(dest);
+        return Err(error);
+    }
 
-    if let (Some(expected), Some(hasher)) = (expected_sha256, hasher) {
-        let actual = hex::encode(hasher.finalize());
-        if actual != expected.to_lowercase() {
-            let _ = fs::remove_file(dest);
-            return Err(format!(
-                "sha256 mismatch for {}: expected {}, got {}",
-                url, expected, actual
-            ));
-        }
+    let actual = hex::encode(hasher.finalize());
+    if actual != expected {
+        let _ = fs::remove_file(dest);
+        return Err(format!(
+            "sha256 mismatch for {}: expected {}, got {}",
+            url, expected, actual
+        ));
     }
 
     Ok(remote)
@@ -663,7 +726,7 @@ pub(crate) fn binary_http_retry_delay(attempt: usize) -> Duration {
 fn copy_response_to_file(
     response: &mut Response,
     file: &mut fs::File,
-    mut hasher: Option<&mut Sha256>,
+    hasher: &mut Sha256,
 ) -> Result<(), String> {
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -676,10 +739,7 @@ fn copy_response_to_file(
 
         file.write_all(&buffer[..read])
             .map_err(|error| error.to_string())?;
-
-        if let Some(ref mut digest) = hasher {
-            digest.update(&buffer[..read]);
-        }
+        hasher.update(&buffer[..read]);
     }
 
     file.flush().map_err(|error| error.to_string())
@@ -949,7 +1009,16 @@ fn plan_for_current_platform(client: &Client, kind: ManagedBinary) -> Result<Dow
 }
 
 fn ytdlp_plan(client: &Client) -> Result<DownloadPlan, String> {
-    let (asset_matcher, install_name) = match (std::env::consts::OS, std::env::consts::ARCH) {
+    let release = fetch_github_latest_release(client, "yt-dlp", "yt-dlp")?;
+    build_ytdlp_plan_from_release(std::env::consts::OS, std::env::consts::ARCH, &release)
+}
+
+pub(crate) fn build_ytdlp_plan_from_release(
+    os: &str,
+    arch: &str,
+    release: &GitHubLatestRelease,
+) -> Result<DownloadPlan, String> {
+    let (asset_matcher, install_name) = match (os, arch) {
         ("windows", "x86") => (
             GitHubReleaseAssetMatcher::Exact("yt-dlp_x86.exe"),
             "yt-dlp.exe",
@@ -966,121 +1035,130 @@ fn ytdlp_plan(client: &Client) -> Result<DownloadPlan, String> {
         ("linux", _) => (GitHubReleaseAssetMatcher::Exact("yt-dlp_linux"), "yt-dlp"),
         ("macos", _) => (GitHubReleaseAssetMatcher::Exact("yt-dlp_macos"), "yt-dlp"),
         _ => {
-            return Err(format!(
-                "yt-dlp is not configured for {}-{}",
-                std::env::consts::OS,
-                std::env::consts::ARCH
-            ));
+            return Err(format!("yt-dlp is not configured for {os}-{arch}"));
         }
     };
-    let release = fetch_github_latest_release(client, "yt-dlp", "yt-dlp")?;
-    let asset_name = select_release_asset_name(&release.assets, asset_matcher)?.to_string();
-    let checksum_asset_name = select_release_asset_name(
+    let asset = select_release_asset(&release.assets, asset_matcher)?;
+    let checksum_asset = select_release_asset(
         &release.assets,
         GitHubReleaseAssetMatcher::Exact("SHA2-256SUMS"),
-    )?
-    .to_string();
+    )?;
+    let expected_sha256 = parse_github_asset_digest(asset)?;
 
     Ok(DownloadPlan {
         install_name,
-        checksum_asset_name: Some(asset_name.clone()),
-        download_url: build_github_relay_url(
+        expected_sha256,
+        checksum_asset_name: Some(asset.name.clone()),
+        download_url: github_asset_download_url("yt-dlp", "yt-dlp", asset),
+        checksum_url: Some(github_asset_download_url(
             "yt-dlp",
             "yt-dlp",
-            &format!("releases/latest/download/{asset_name}"),
-        ),
-        checksum_url: Some(build_github_relay_url(
-            "yt-dlp",
-            "yt-dlp",
-            &format!("releases/latest/download/{checksum_asset_name}"),
+            checksum_asset,
         )),
         archive_kind: ArchiveKind::Raw,
     })
 }
 
 fn ffmpeg_plan(client: &Client) -> Result<DownloadPlan, String> {
-    let install_name = install_name_for_kind(ManagedBinary::Ffmpeg);
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    build_ffmpeg_plan_for_target(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        |owner, repo| fetch_github_latest_release(client, owner, repo),
+    )
+}
+
+pub(crate) fn build_ffmpeg_plan_for_target(
+    os: &str,
+    arch: &str,
+    fetch_release: impl FnOnce(&str, &str) -> Result<GitHubLatestRelease, String>,
+) -> Result<DownloadPlan, String> {
+    let install_name = if os == "windows" {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    match (os, arch) {
         ("windows", "x86") | ("windows", "x86_64") | ("windows", "aarch64") => {
             // Use Gyan's full release build. The BtbN Windows nightly's GLib
             // startup can race stack-guard initialization before main runs.
-            let release = fetch_github_latest_release(client, "GyanD", "codexffmpeg")?;
-            let asset_name = select_release_asset_name(
+            let release = fetch_release("GyanD", "codexffmpeg")?;
+            let asset = select_release_asset(
                 &release.assets,
                 GitHubReleaseAssetMatcher::Suffix("-full_build.zip"),
-            )?
-            .to_string();
+            )?;
+            let expected_sha256 = parse_github_asset_digest(asset)?.ok_or_else(|| {
+                format!(
+                    "release asset {} from GyanD/codexffmpeg is missing a verified sha256 digest",
+                    asset.name
+                )
+            })?;
             Ok(DownloadPlan {
                 install_name,
+                expected_sha256: Some(expected_sha256),
                 checksum_asset_name: None,
-                download_url: build_github_relay_url(
-                    "GyanD",
-                    "codexffmpeg",
-                    &format!("releases/latest/download/{asset_name}"),
-                ),
+                download_url: github_asset_download_url("GyanD", "codexffmpeg", asset),
                 checksum_url: None,
                 archive_kind: ArchiveKind::Zip,
             })
         }
-        ("linux", "x86_64") => {
-            let release = fetch_github_latest_release(client, "BtbN", "FFmpeg-Builds")?;
-            let asset_name = select_release_asset_name(
+        ("linux", "x86_64") | ("linux", "aarch64") => {
+            let suffix = if arch == "aarch64" {
+                "-linuxarm64-gpl.tar.xz"
+            } else {
+                "-linux64-gpl.tar.xz"
+            };
+            let release = fetch_release("BtbN", "FFmpeg-Builds")?;
+            let asset =
+                select_release_asset(&release.assets, GitHubReleaseAssetMatcher::Suffix(suffix))?;
+            let expected_sha256 = parse_github_asset_digest(asset)?;
+            let checksum_asset = select_release_asset(
                 &release.assets,
-                GitHubReleaseAssetMatcher::Suffix("-linux64-gpl.tar.xz"),
-            )?
-            .to_string();
+                GitHubReleaseAssetMatcher::Exact("checksums.sha256"),
+            )
+            .ok();
+            let (checksum_url, checksum_asset_name) = match checksum_asset {
+                Some(checksum_asset) => (
+                    Some(github_asset_download_url(
+                        "BtbN",
+                        "FFmpeg-Builds",
+                        checksum_asset,
+                    )),
+                    Some(asset.name.clone()),
+                ),
+                None => (None, None),
+            };
+            if expected_sha256.is_none() && checksum_url.is_none() {
+                return Err(format!(
+                    "release asset {} from BtbN/FFmpeg-Builds has neither a sha256 digest nor checksums.sha256",
+                    asset.name
+                ));
+            }
             Ok(DownloadPlan {
                 install_name,
-                checksum_asset_name: None,
-                download_url: build_github_relay_url(
-                    "BtbN",
-                    "FFmpeg-Builds",
-                    &format!("releases/latest/download/{asset_name}"),
-                ),
-                checksum_url: None,
-                archive_kind: ArchiveKind::TarXz,
-            })
-        }
-        ("linux", "aarch64") => {
-            let release = fetch_github_latest_release(client, "BtbN", "FFmpeg-Builds")?;
-            let asset_name = select_release_asset_name(
-                &release.assets,
-                GitHubReleaseAssetMatcher::Suffix("-linuxarm64-gpl.tar.xz"),
-            )?
-            .to_string();
-            Ok(DownloadPlan {
-                install_name,
-                checksum_asset_name: None,
-                download_url: build_github_relay_url(
-                    "BtbN",
-                    "FFmpeg-Builds",
-                    &format!("releases/latest/download/{asset_name}"),
-                ),
-                checksum_url: None,
+                expected_sha256,
+                checksum_asset_name,
+                download_url: github_asset_download_url("BtbN", "FFmpeg-Builds", asset),
+                checksum_url,
                 archive_kind: ArchiveKind::TarXz,
             })
         }
         ("macos", "aarch64") => Ok(DownloadPlan {
             install_name,
+            expected_sha256: Some(MACOS_ARM64_FFMPEG_SHA256.to_string()),
             checksum_asset_name: None,
-            download_url:
-                "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/snapshot/ffmpeg.zip"
-                    .to_string(),
+            download_url: MACOS_ARM64_FFMPEG_URL.to_string(),
             checksum_url: None,
             archive_kind: ArchiveKind::Zip,
         }),
         ("macos", "x86_64") => Ok(DownloadPlan {
             install_name,
+            expected_sha256: Some(MACOS_X86_64_FFMPEG_SHA256.to_string()),
             checksum_asset_name: None,
-            download_url: "https://evermeet.cx/ffmpeg/get/zip".to_string(),
+            download_url: MACOS_X86_64_FFMPEG_URL.to_string(),
             checksum_url: None,
             archive_kind: ArchiveKind::Zip,
         }),
-        _ => Err(format!(
-            "ffmpeg is not configured for {}-{}",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        )),
+        _ => Err(format!("ffmpeg is not configured for {os}-{arch}")),
     }
 }
 
@@ -1088,8 +1166,51 @@ pub(crate) fn build_github_api_url(owner: &str, repo: &str, suffix: &str) -> Str
     format!("{GITHUB_API_BASE}/{owner}/{repo}/{suffix}")
 }
 
-pub(crate) fn build_github_relay_url(owner: &str, repo: &str, suffix: &str) -> String {
-    format!("{GITHUB_RELAY_BASE}/{owner}/{repo}/{suffix}")
+pub(crate) fn build_github_download_url(owner: &str, repo: &str, suffix: &str) -> String {
+    format!("{GITHUB_DOWNLOAD_BASE}/{owner}/{repo}/{suffix}")
+}
+
+fn github_asset_download_url(
+    owner: &str,
+    repo: &str,
+    asset: &GitHubLatestReleaseAsset,
+) -> String {
+    if let Some(url) = asset.browser_download_url.as_deref() {
+        if url.starts_with("https://github.com/") {
+            return url.to_string();
+        }
+    }
+    build_github_download_url(owner, repo, &format!("releases/latest/download/{}", asset.name))
+}
+
+pub(crate) fn parse_github_asset_digest(
+    asset: &GitHubLatestReleaseAsset,
+) -> Result<Option<String>, String> {
+    let Some(raw) = asset.digest.as_deref() else {
+        return Ok(None);
+    };
+    let hash = raw.strip_prefix("sha256:").ok_or_else(|| {
+        format!(
+            "unsupported digest format for release asset {}: {}",
+            asset.name, raw
+        )
+    })?;
+    let normalized = normalize_sha256(hash).ok_or_else(|| {
+        format!(
+            "invalid sha256 digest for release asset {}: {}",
+            asset.name, raw
+        )
+    })?;
+    Ok(Some(normalized))
+}
+
+fn normalize_sha256(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        Some(trimmed.to_lowercase())
+    } else {
+        None
+    }
 }
 
 /// Release asset names are upstream-owned and may change shape over time even
@@ -1110,17 +1231,15 @@ fn fetch_github_latest_release(
     .map_err(|error| error.to_string())
 }
 
-pub(crate) fn select_release_asset_name<'a>(
+pub(crate) fn select_release_asset<'a>(
     assets: &'a [GitHubLatestReleaseAsset],
     matcher: GitHubReleaseAssetMatcher,
-) -> Result<&'a str, String> {
-    let matched = assets
+) -> Result<&'a GitHubLatestReleaseAsset, String> {
+    if let Some(asset) = assets
         .iter()
-        .map(|asset| asset.name.as_str())
-        .find(|name| release_asset_matcher_matches(matcher, name));
-
-    if let Some(name) = matched {
-        return Ok(name);
+        .find(|asset| release_asset_matcher_matches(matcher, &asset.name))
+    {
+        return Ok(asset);
     }
 
     let available_assets = assets
@@ -1134,6 +1253,14 @@ pub(crate) fn select_release_asset_name<'a>(
     ))
 }
 
+#[cfg(test)]
+pub(crate) fn select_release_asset_name<'a>(
+    assets: &'a [GitHubLatestReleaseAsset],
+    matcher: GitHubReleaseAssetMatcher,
+) -> Result<&'a str, String> {
+    select_release_asset(assets, matcher).map(|asset| asset.name.as_str())
+}
+
 pub(crate) fn release_asset_matcher_matches(
     matcher: GitHubReleaseAssetMatcher,
     asset_name: &str,
@@ -1145,15 +1272,28 @@ pub(crate) fn release_asset_matcher_matches(
 }
 
 pub(crate) fn parse_sha256(sums: &str, asset_name: &str) -> Option<String> {
+    if asset_name.is_empty() {
+        return None;
+    }
+
     for line in sums.lines() {
         let line = line.trim();
-        if line.is_empty() || !line.ends_with(asset_name) {
+        if line.is_empty() {
             continue;
         }
 
-        let hash = line.split_whitespace().next()?.trim();
-        if hash.len() == 64 && hash.chars().all(|ch| ch.is_ascii_hexdigit()) {
-            return Some(hash.to_lowercase());
+        let Some((hash, rest)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let file_field = rest.trim_start();
+        let file_field = file_field.strip_prefix('*').unwrap_or(file_field);
+        let file_field = file_field.strip_prefix("./").unwrap_or(file_field);
+        if file_field != asset_name {
+            continue;
+        }
+
+        if let Some(normalized) = normalize_sha256(hash) {
+            return Some(normalized);
         }
     }
 

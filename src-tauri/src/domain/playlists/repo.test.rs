@@ -6884,3 +6884,307 @@ fn benchmark_playback_loaders_seeded_100_track_fixture() {
         reset_db();
     });
 }
+
+fn collection_with_tracks_across_groups(
+    url: &str,
+    group_count: usize,
+    tracks_per_group: usize,
+) -> Collection {
+    let owner = collection_owner("Benchmark Collection", url, "youtube/benchmark-collection");
+    let mut musics = Vec::with_capacity(group_count * tracks_per_group);
+    for group_idx in 0..group_count {
+        let group_name = format!("Group {:02}", group_idx + 1);
+        let group = Group {
+            name: group_name.clone(),
+            url: format!("{url}#group-{}", group_idx + 1),
+            collection: owner.clone(),
+            folder: group_name.clone(),
+        };
+        for track_idx in 0..tracks_per_group {
+            let global_idx = group_idx * tracks_per_group + track_idx + 1;
+            let track_url = format!("{url}#track-{global_idx}");
+            musics.push(Music {
+                occurrence_id: String::new(),
+                name: format!("Track {global_idx:03}"),
+                alias: format!("Track {global_idx:03}"),
+                group: group.clone(),
+                canonical_music_id: music_canonical_id(&track_url, 0, 180_000),
+                url: track_url,
+                path: Some(format!("{group_name}/Track {global_idx:03}.m4a")),
+                start_ms: 0,
+                end_ms: 180_000,
+                liked: false,
+                loudness_profile: None,
+            });
+        }
+    }
+
+    Collection {
+        name: "Benchmark Collection".to_string(),
+        url: url.to_string(),
+        folder: "youtube/benchmark-collection".to_string(),
+        musics,
+        last_updated: "2026-03-27T00:00:00Z".to_string(),
+        enable_updates: Some(true),
+    }
+}
+
+#[test]
+fn benchmark_200_track_collection_read_and_list() {
+    let _guard = acquire_db_test_lock();
+
+    run_async(async {
+        ensure_db().await;
+        bootstrap_collection_write_schema().await;
+
+        let url = "https://example.com/benchmark-200-tracks";
+        let collection = collection_with_tracks_across_groups(url, 10, 20);
+        assert_eq!(collection.musics.len(), 200);
+        let saved = upsert_collection(&collection)
+            .await
+            .expect("200-track collection should save");
+        assert_eq!(saved.musics.len(), 200);
+
+        super::repo::reset_collection_read_metrics();
+        let get_started = Instant::now();
+        let loaded = get_collection_by_url(url)
+            .await
+            .expect("get_collection_by_url should succeed")
+            .expect("collection should exist");
+        let get_elapsed = get_started.elapsed();
+        let get_metrics = super::repo::snapshot_collection_read_metrics();
+        assert_eq!(loaded.musics.len(), 200);
+
+        super::repo::reset_collection_read_metrics();
+        let list_started = Instant::now();
+        let listed = list_collections()
+            .await
+            .expect("list_collections should succeed");
+        let list_elapsed = list_started.elapsed();
+        let list_metrics = super::repo::snapshot_collection_read_metrics();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].musics.len(), 200);
+
+        eprintln!(
+            "[benchmark-200-tracks] get_collection_by_url: elapsed_ms={:.2} ddl_queries={} owner_edge_inspection_queries={} get_record_calls={}",
+            get_elapsed.as_secs_f64() * 1000.0,
+            get_metrics.schema_ddl_queries,
+            get_metrics.owner_edge_inspection_queries,
+            get_metrics.collection_get_record_calls,
+        );
+        eprintln!(
+            "[benchmark-200-tracks] list_collections: elapsed_ms={:.2} ddl_queries={} owner_edge_inspection_queries={} list_calls={} get_record_calls={}",
+            list_elapsed.as_secs_f64() * 1000.0,
+            list_metrics.schema_ddl_queries,
+            list_metrics.owner_edge_inspection_queries,
+            list_metrics.collection_list_calls,
+            list_metrics.collection_get_record_calls,
+        );
+
+        assert_eq!(get_metrics.schema_ddl_queries, 0);
+        assert_eq!(get_metrics.owner_edge_inspection_queries, 0);
+        assert_eq!(get_metrics.collection_get_record_calls, 1);
+
+        assert_eq!(list_metrics.schema_ddl_queries, 0);
+        assert_eq!(list_metrics.owner_edge_inspection_queries, 0);
+        assert_eq!(list_metrics.collection_list_calls, 1);
+        assert_eq!(list_metrics.collection_get_record_calls, 0);
+
+        reset_db();
+    });
+}
+
+#[test]
+fn healthy_collection_reads_skip_ddl_and_per_track_owner_edge_normalization() {
+    let _guard = acquire_db_test_lock();
+
+    run_async(async {
+        ensure_db().await;
+        super::repo::initialize_collection_graph_on_startup()
+            .await
+            .expect("startup collection graph initialization should succeed");
+
+        let url = "https://example.com/healthy-no-read-repair";
+        let collection = collection_with_tracks_across_groups(url, 3, 5);
+        let saved = upsert_collection(&collection)
+            .await
+            .expect("collection should save cleanly");
+
+        super::repo::reset_collection_read_metrics();
+        let by_url = get_collection_by_url(&saved.url)
+            .await
+            .expect("get_collection_by_url should succeed")
+            .expect("collection should exist");
+        let url_metrics = super::repo::snapshot_collection_read_metrics();
+        assert_eq!(by_url.musics.len(), 15);
+        assert_eq!(url_metrics.schema_ddl_queries, 0);
+        assert_eq!(url_metrics.owner_edge_inspection_queries, 0);
+        assert_eq!(url_metrics.collection_get_record_calls, 1);
+
+        super::repo::reset_collection_read_metrics();
+        let by_name = super::repo::get_collection_by_name(&saved.name)
+            .await
+            .expect("get_collection_by_name should succeed")
+            .expect("collection should exist");
+        let name_metrics = super::repo::snapshot_collection_read_metrics();
+        assert_eq!(by_name.musics.len(), 15);
+        assert_eq!(name_metrics.schema_ddl_queries, 0);
+        assert_eq!(name_metrics.owner_edge_inspection_queries, 0);
+        assert_eq!(name_metrics.collection_get_record_calls, 1);
+
+        super::repo::reset_collection_read_metrics();
+        let listed = list_collections()
+            .await
+            .expect("list_collections should succeed");
+        let list_metrics = super::repo::snapshot_collection_read_metrics();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].musics.len(), 15);
+        assert_eq!(list_metrics.schema_ddl_queries, 0);
+        assert_eq!(list_metrics.owner_edge_inspection_queries, 0);
+        assert_eq!(list_metrics.collection_list_calls, 1);
+        assert_eq!(list_metrics.collection_get_record_calls, 0);
+
+        reset_db();
+    });
+}
+
+#[test]
+fn startup_normalization_repairs_preexisting_duplicate_owner_edges_before_reads() {
+    let _guard = acquire_db_test_lock();
+
+    run_async(async {
+        ensure_db().await;
+        bootstrap_collection_write_schema().await;
+
+        let collection = grouped_collection("https://example.com/startup-duplicate-owner");
+        let saved = upsert_collection(&collection)
+            .await
+            .expect("collection should save");
+        let collection_record = saved
+            .resolve_record_id()
+            .await
+            .expect("collection record should resolve");
+        let original = saved.musics[0].clone();
+        let music_record = original
+            .resolve_record_id()
+            .await
+            .expect("music record should resolve");
+        let group_record = original
+            .group
+            .resolve_record_id()
+            .await
+            .expect("group record should resolve");
+
+        insert_group_edges(&group_record, std::slice::from_ref(&music_record)).await;
+        insert_collection_group_edge(&collection_record, &group_record).await;
+
+        super::repo::initialize_collection_graph_on_startup()
+            .await
+            .expect("startup normalization should repair pre-existing duplicate owner edges");
+
+        super::repo::reset_collection_read_metrics();
+        let loaded = get_collection_by_url(&saved.url)
+            .await
+            .expect("get_collection_by_url should succeed without fallback repair")
+            .expect("collection should exist");
+        let metrics = super::repo::snapshot_collection_read_metrics();
+
+        assert_eq!(loaded.musics.len(), 1);
+        assert_eq!(loaded.musics[0].group.url, original.group.url);
+        assert_eq!(loaded.musics[0].group.collection.url, saved.url);
+        assert_eq!(metrics.schema_ddl_queries, 0);
+        assert_eq!(metrics.owner_edge_inspection_queries, 0);
+        assert_eq!(metrics.collection_get_record_calls, 1);
+
+        reset_db();
+    });
+}
+
+#[test]
+fn list_collections_recovers_from_duplicate_owner_edges_injected_after_startup() {
+    let _guard = acquire_db_test_lock();
+
+    run_async(async {
+        ensure_db().await;
+        super::repo::initialize_collection_graph_on_startup()
+            .await
+            .expect("startup initialization should succeed");
+
+        let collection = grouped_collection("https://example.com/list-duplicate-owner");
+        let saved = upsert_collection(&collection)
+            .await
+            .expect("collection should save");
+        let collection_record = saved
+            .resolve_record_id()
+            .await
+            .expect("collection record should resolve");
+        let original = saved.musics[0].clone();
+        let music_record = original
+            .resolve_record_id()
+            .await
+            .expect("music record should resolve");
+        let group_record = original
+            .group
+            .resolve_record_id()
+            .await
+            .expect("group record should resolve");
+
+        insert_group_edges(&group_record, std::slice::from_ref(&music_record)).await;
+        insert_collection_group_edge(&collection_record, &group_record).await;
+
+        let listed = list_collections()
+            .await
+            .expect("list_collections should recover from duplicate owner edges");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].musics.len(), 1);
+        assert_eq!(listed[0].musics[0].group.url, original.group.url);
+        assert_eq!(listed[0].musics[0].group.collection.url, saved.url);
+
+        super::repo::reset_collection_read_metrics();
+        let listed_again = list_collections()
+            .await
+            .expect("subsequent list_collections should succeed without repair");
+        let metrics = super::repo::snapshot_collection_read_metrics();
+        assert_eq!(listed_again.len(), 1);
+        assert_eq!(metrics.owner_edge_inspection_queries, 0);
+        assert_eq!(metrics.collection_list_calls, 1);
+        assert_eq!(metrics.collection_get_record_calls, 0);
+
+        reset_db();
+    });
+}
+
+#[test]
+fn schema_bootstrap_memoization_resets_across_reinit_db() {
+    let _guard = acquire_db_test_lock();
+
+    run_async(async {
+        ensure_db().await;
+        super::repo::reset_collection_read_metrics();
+
+        let _ = list_collections()
+            .await
+            .expect("first read on fresh DB should bootstrap schema");
+        let first_metrics = super::repo::snapshot_collection_read_metrics();
+        assert_eq!(first_metrics.schema_ddl_queries, 3);
+
+        super::repo::reset_collection_read_metrics();
+        let _ = list_collections()
+            .await
+            .expect("second read on same DB should reuse memoized schema bootstrap");
+        let second_metrics = super::repo::snapshot_collection_read_metrics();
+        assert_eq!(second_metrics.schema_ddl_queries, 0);
+
+        reset_db();
+        ensure_db().await;
+        super::repo::reset_collection_read_metrics();
+
+        let _ = list_collections()
+            .await
+            .expect("first read after reinit_db should bootstrap fresh DB schema");
+        let reinit_metrics = super::repo::snapshot_collection_read_metrics();
+        assert_eq!(reinit_metrics.schema_ddl_queries, 3);
+
+        reset_db();
+    });
+}

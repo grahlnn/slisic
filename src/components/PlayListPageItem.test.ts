@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { collectionTitleTextRetainHoverClassName } from "./collectionTitle";
 import {
+  isPlayListPageItemSettingsShortcut,
   resolvePlayListPageItemCommittedText,
   resolvePlayListPageItemRequestedTitleHoverVisual,
   resolvePlayListPageItemTitleHoverLockRequestedVisual,
@@ -9,6 +10,7 @@ import {
   resolvePlayListPageItemTitleFrameClassName,
   resolvePlayListPageItemTitleRetainKey,
   resolvePlayListPageItemTitleRetainRequestKey,
+  shouldCommitPlayListPageItemFromKeyboard,
 } from "./PlayListPageItem";
 import {
   resolvePlayListPageItemSlotPositionAnimationEnabled,
@@ -260,6 +262,59 @@ describe("PlayListPageItem", () => {
         locked: false,
         visual: "none",
       },
+    );
+  });
+
+  test("triggers settings commit from Shift+F10 and ContextMenu when secondary commit is enabled", () => {
+    assert.equal(
+      isPlayListPageItemSettingsShortcut({
+        key: "F10",
+        shiftKey: true,
+      }),
+      true,
+    );
+    assert.equal(
+      isPlayListPageItemSettingsShortcut({
+        key: "ContextMenu",
+        shiftKey: false,
+      }),
+      true,
+    );
+    assert.equal(
+      isPlayListPageItemSettingsShortcut({
+        key: "F10",
+        shiftKey: false,
+      }),
+      false,
+    );
+    assert.equal(
+      isPlayListPageItemSettingsShortcut({
+        key: "F10",
+        shiftKey: true,
+        ctrlKey: true,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldCommitPlayListPageItemFromKeyboard({
+        event: { key: "F10", shiftKey: true },
+        gesture: "secondary-only",
+      }),
+      true,
+    );
+    assert.equal(
+      shouldCommitPlayListPageItemFromKeyboard({
+        event: { key: "ContextMenu", shiftKey: false },
+        gesture: "primary-and-secondary",
+      }),
+      true,
+    );
+    assert.equal(
+      shouldCommitPlayListPageItemFromKeyboard({
+        event: { key: "F10", shiftKey: true },
+        gesture: "disabled",
+      }),
+      false,
     );
   });
 });
