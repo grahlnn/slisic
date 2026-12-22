@@ -841,7 +841,7 @@ pub async fn submit_youtube_cookies_and_resume_download_task(
 }
 
 async fn resume_all_youtube_credential_blocked_tasks() -> Result<Vec<DownloadTask>> {
-    let tasks = repo::list_tasks().await?;
+    let tasks = repo::list_tasks_by_statuses(&[DownloadTaskStatus::AwaitingCredentials]).await?;
     let mut resumed = Vec::new();
 
     for task in tasks {
@@ -3983,7 +3983,14 @@ fn spawn_recovery(app: AppHandle) {
 
 #[cfg(not(test))]
 pub(crate) async fn recover_incomplete_download_tasks() -> Result<usize> {
-    let tasks = repo::list_tasks().await?;
+    let tasks = repo::list_tasks_by_statuses(&[
+        DownloadTaskStatus::Queued,
+        DownloadTaskStatus::Resolving,
+        DownloadTaskStatus::Downloading,
+        DownloadTaskStatus::Persisting,
+        DownloadTaskStatus::Interrupted,
+    ])
+    .await?;
     let mut recovered = 0_usize;
 
     for mut task in tasks {
